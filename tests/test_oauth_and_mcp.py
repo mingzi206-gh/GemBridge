@@ -19,7 +19,7 @@ import unittest
 from starlette.applications import Starlette
 
 import gateway
-from gateway import mcp_server
+from gateway import mcp_server, office_ops
 
 
 def _pkce_pair() -> tuple[str, str]:
@@ -258,6 +258,9 @@ class TestOAuthAndMcp(unittest.TestCase):
         self.assertFalse(self.store.consume_pairing_code(res3["code"]))
 
     def test_list_effective_tool_names_counts_and_gating(self) -> None:
+        ro_off = int(office_ops.has_office_read_support())
+        rw_off = ro_off + int(office_ops.has_office_write_support())
+
         ro = mcp_server.list_effective_tool_names(allow_shell=False, read_only=True, allow_desktop_handoff=False)
         ro_desk = mcp_server.list_effective_tool_names(allow_shell=True, read_only=True, allow_desktop_handoff=True)
         std = mcp_server.list_effective_tool_names(allow_shell=False, read_only=False, allow_desktop_handoff=False)
@@ -265,16 +268,17 @@ class TestOAuthAndMcp(unittest.TestCase):
         pwr = mcp_server.list_effective_tool_names(allow_shell=True, read_only=False, allow_desktop_handoff=False)
         pwr_desk = mcp_server.list_effective_tool_names(allow_shell=True, read_only=False, allow_desktop_handoff=True)
 
-        self.assertEqual(len(ro), 15)
-        self.assertEqual(len(ro_desk), 15)
+        self.assertEqual(len(ro), 15 + ro_off)
+        self.assertEqual(len(ro_desk), 15 + ro_off)
         self.assertNotIn("desktop_handoff", ro_desk)
+        self.assertNotIn("office_write", ro_desk)
         self.assertNotIn("checkpoints_manage", ro)
         self.assertIn("files_search_batch", ro)
         self.assertIn("memory_manage", ro)
         self.assertIn("collab_board", ro)
 
-        self.assertEqual(len(std), 22)
-        self.assertEqual(len(std_desk), 23)
+        self.assertEqual(len(std), 22 + rw_off)
+        self.assertEqual(len(std_desk), 23 + rw_off)
         self.assertIn("files_search_batch", std)
         self.assertIn("checkpoints_manage", std)
         self.assertIn("memory_manage", std)
@@ -282,8 +286,8 @@ class TestOAuthAndMcp(unittest.TestCase):
         self.assertNotIn("desktop_handoff", std)
         self.assertIn("desktop_handoff", std_desk)
 
-        self.assertEqual(len(pwr), 24)
-        self.assertEqual(len(pwr_desk), 25)
+        self.assertEqual(len(pwr), 24 + rw_off)
+        self.assertEqual(len(pwr_desk), 25 + rw_off)
         self.assertIn("files_search_batch", pwr)
         self.assertIn("checkpoints_manage", pwr)
         self.assertIn("memory_manage", pwr)
@@ -307,11 +311,11 @@ class TestOAuthAndMcp(unittest.TestCase):
         pwr_desk_nomem = mcp_server.list_effective_tool_names(
             allow_shell=True, read_only=False, allow_desktop_handoff=True, builtin_memory=False
         )
-        self.assertEqual(len(ro_nomem), 14)
-        self.assertEqual(len(std_nomem), 21)
-        self.assertEqual(len(std_desk_nomem), 22)
-        self.assertEqual(len(pwr_nomem), 23)
-        self.assertEqual(len(pwr_desk_nomem), 24)
+        self.assertEqual(len(ro_nomem), 14 + ro_off)
+        self.assertEqual(len(std_nomem), 21 + rw_off)
+        self.assertEqual(len(std_desk_nomem), 22 + rw_off)
+        self.assertEqual(len(pwr_nomem), 23 + rw_off)
+        self.assertEqual(len(pwr_desk_nomem), 24 + rw_off)
         for group in (ro_nomem, std_nomem, std_desk_nomem, pwr_nomem, pwr_desk_nomem):
             self.assertNotIn("memory_manage", group)
             self.assertIn("collab_board", group)

@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from starlette.applications import Starlette
 
-from gateway import task_gateway
+from gateway import office_ops, task_gateway
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _UI_CSRF_RE = re.compile(r'const\s+UI_CSRF\s*=\s*("[^"]+")')
@@ -522,8 +522,10 @@ class TestAsgiFactory(unittest.TestCase):
                     self.assertEqual(st2, 200)
                     names1 = [t["name"] for t in tl1["result"]["tools"]]
                     names2 = [t["name"] for t in tl2["result"]["tools"]]
-                    self.assertEqual(len(names1), 24, f"Expected 24 power tools, got {len(names1)}: {names1}")
-                    self.assertEqual(len(names2), 15, f"Expected 15 readonly tools, got {len(names2)}: {names2}")
+                    ro_off = int(office_ops.has_office_read_support())
+                    rw_off = ro_off + int(office_ops.has_office_write_support())
+                    self.assertEqual(len(names1), 24 + rw_off, f"Expected {24 + rw_off} power tools, got {len(names1)}: {names1}")
+                    self.assertEqual(len(names2), 15 + ro_off, f"Expected {15 + ro_off} readonly tools, got {len(names2)}: {names2}")
                     self.assertIn("files_write", names1)
                     self.assertIn("checkpoints_manage", names1)
                     self.assertIn("memory_manage", names1)

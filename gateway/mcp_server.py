@@ -37,6 +37,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from . import __version__ as _PKG_VERSION
+from . import office_ops
 from .oauth_server import (
     MAX_ACTIVE_PAIRING_CODES,
     MAX_DCR_PER_IP_5M,
@@ -885,12 +886,95 @@ MCP_DESKTOP_HANDOFF_TOOL_DEFINITION: dict[str, Any] = {
 }
 
 
+MCP_OFFICE_READ_TOOL_DEFINITION: dict[str, Any] = {
+    "name": "office_read",
+    "description": (
+        "Read Excel (xlsx), Word (docx), and PDF documents inside the workspace "
+        "(Excel sheet/range cell reads, Word paragraphs and tables, paginated PDF text extraction; <=20 MiB, secret-redacted)."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Relative .xlsx, .docx, or .pdf path inside workspace or '@mount/...'."},
+            "sheet": {"type": "string", "description": "Worksheet name for .xlsx reads (defaults to first sheet)."},
+            "cell_range": {"type": "string", "description": "A1 cell or range for .xlsx reads (e.g. 'A1:F50' or 'B2')."},
+            "max_rows": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200, "description": "Maximum rows returned for .xlsx reads."},
+            "max_cols": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Maximum columns returned for .xlsx reads."},
+            "include_paragraphs": {"type": "boolean", "default": True, "description": "Include paragraphs when reading .docx files."},
+            "include_tables": {"type": "boolean", "default": True, "description": "Include tables when reading .docx files."},
+            "start_paragraph": {"type": "integer", "minimum": 0, "default": 0, "description": "0-based starting paragraph index for .docx pagination."},
+            "max_paragraphs": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200, "description": "Maximum paragraphs returned for .docx reads."},
+            "start_page": {"type": "integer", "minimum": 1, "default": 1, "description": "1-based starting page number for .pdf reads."},
+            "end_page": {"type": "integer", "minimum": 1, "description": "1-based inclusive ending page number for .pdf reads."},
+            "max_pages": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Maximum PDF pages extracted in a single call."},
+            "max_chars": {"type": "integer", "minimum": 500, "maximum": 32000, "default": 32000, "description": "Maximum total extracted characters (<=32000)."},
+        },
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+    "annotations": {"title": "Read Office or PDF Document", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+}
+
+
+MCP_OFFICE_WRITE_TOOL_DEFINITION: dict[str, Any] = {
+    "name": "office_write",
+    "description": (
+        "Edit or create Excel (xlsx) and Word (docx) documents inside the workspace with atomic replacement "
+        "and automatic pre-mutation binary checkpoints (<=10 MiB; macro and legacy formats rejected)."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Relative .xlsx or .docx path inside workspace or writable '@mount/...'."},
+            "create_if_missing": {"type": "boolean", "default": False, "description": "Create a new .xlsx or .docx document if target path does not exist."},
+            "sheet": {"type": "string", "description": "Target worksheet name for .xlsx writes (defaults to active/first sheet)."},
+            "create_sheet": {"type": "boolean", "default": False, "description": "Create worksheet 'sheet' in .xlsx if it does not exist."},
+            "cells": {"type": "object", "description": "Map of A1 cell coordinates to scalar values for .xlsx (e.g. {'A1': 'Item', 'B1': 42})."},
+            "start_cell": {"type": "string", "default": "A1", "description": "Top-left A1 anchor cell when writing 2D 'values' to .xlsx."},
+            "cell_range": {"type": "string", "description": "Optional A1 target range (e.g. 'A1:C2') validating 'values' dimensions."},
+            "values": {
+                "type": "array",
+                "items": {"type": "array"},
+                "description": "2D row/column values array written starting at 'start_cell' or 'cell_range' in .xlsx.",
+            },
+            "append_rows": {
+                "type": "array",
+                "items": {"type": "array"},
+                "description": "2D array of rows appended to the end of the target .xlsx worksheet.",
+            },
+            "operations": {
+                "type": "array",
+                "items": {"type": "object"},
+                "description": (
+                    "Ordered targeted .docx edits: {action: 'append_paragraph'|'replace_paragraph'|'insert_paragraph'|"
+                    "'delete_paragraph'|'replace_text'|'set_table_cell'|'append_table', ...}."
+                ),
+            },
+            "paragraphs": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Shorthand array of paragraphs to append to a .docx document.",
+            },
+            "tables": {
+                "type": "array",
+                "items": {"type": "array"},
+                "description": "Shorthand array of 2D row matrices to append as tables to a .docx document.",
+            },
+        },
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+    "annotations": {"title": "Write or Edit Office Document", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+}
+
+
 _MUTATING_MCP_TOOLS = frozenset(
     {
         "files_patch",
         "files_write",
         "files_move",
         "files_delete",
+        "office_write",
         "checkpoints_manage",
         "job_submit",
         "job_cancel",
@@ -919,6 +1003,10 @@ def list_effective_tool_names(
         names.append(MCP_PROC_TOOL_DEFINITION["name"])
     if allow_desktop_handoff and not read_only:
         names.append(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION["name"])
+    if office_ops.has_office_read_support():
+        names.append(MCP_OFFICE_READ_TOOL_DEFINITION["name"])
+    if not read_only and office_ops.has_office_write_support():
+        names.append(MCP_OFFICE_WRITE_TOOL_DEFINITION["name"])
     return names
 
 
@@ -1126,6 +1214,11 @@ def build_mcp_and_oauth_routes(
                 defs.append(json.loads(json.dumps(MCP_PROC_TOOL_DEFINITION)))
             if eff_desktop:
                 defs.append(json.loads(json.dumps(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION)))
+
+        if office_ops.has_office_read_support():
+            defs.append(json.loads(json.dumps(MCP_OFFICE_READ_TOOL_DEFINITION)))
+        if not eff_ro and office_ops.has_office_write_support():
+            defs.append(json.loads(json.dumps(MCP_OFFICE_WRITE_TOOL_DEFINITION)))
 
         if mcp_hub is not None:
             list_fn = getattr(mcp_hub, "list_exposed_tools", None)
@@ -1417,6 +1510,32 @@ def build_mcp_and_oauth_routes(
             if "desktop_handoff" not in handlers:
                 return _tool_err({"ok": False, "error": "desktop_handoff handler not registered"})
             st, data = await _dispatch_internal(orig_request, "desktop_handoff", "POST", "/v1/desktop/handoff", json_body=arguments)
+        elif name == "office_read":
+            if not office_ops.has_office_read_support():
+                return _tool_err(
+                    {
+                        "ok": False,
+                        "error": "Optional Office/PDF dependencies are not installed",
+                        "hint": office_ops.office_install_hint(),
+                    }
+                )
+            if "office_read" not in handlers:
+                return _tool_err({"ok": False, "error": "office_read handler not registered"})
+            st, data = await _dispatch_internal(orig_request, "office_read", "POST", "/v1/office/read", json_body=arguments)
+        elif name == "office_write":
+            if eff_ro:
+                return _tool_err({"ok": False, "error": "Gateway is in read-only mode (office_write disabled)"})
+            if not office_ops.has_office_write_support():
+                return _tool_err(
+                    {
+                        "ok": False,
+                        "error": "Optional Office write dependencies (openpyxl / python-docx) are not installed",
+                        "hint": office_ops.office_install_hint(),
+                    }
+                )
+            if "office_write" not in handlers:
+                return _tool_err({"ok": False, "error": "office_write handler not registered"})
+            st, data = await _dispatch_internal(orig_request, "office_write", "POST", "/v1/office/write", json_body=arguments)
         elif name == "exec_tool":
             st, data = await _dispatch_internal(orig_request, "exec", "POST", "/v1/exec", json_body=arguments)
         elif name == "job_submit":

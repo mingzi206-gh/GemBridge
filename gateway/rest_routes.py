@@ -36,6 +36,7 @@ from . import config as cfg
 from . import desktop_bridge
 from . import mcp_server
 from . import memory_store
+from . import office_ops
 from . import vision_bridge
 from .context import PY_SEARCH_SKIP_DIRS, GatewayContext
 from .exec_policy import (
@@ -234,6 +235,10 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             allowed_tools.append("shell")
         if eff_desktop:
             endpoints["POST /v1/desktop/handoff"] = "Opt-in local desktop handoff: {action:'open_url'|'open_file'|'notify'|'clipboard_write'|'clipboard_read', ...}"
+        if office_ops.has_office_read_support():
+            endpoints["POST /v1/office/read"] = "Read Office/PDF document (.xlsx, .docx, .pdf; <=20 MiB, redacted): {path, sheet?, cell_range?, start_page?, end_page?, max_chars=32000}"
+        if not eff_ro and office_ops.has_office_write_support():
+            endpoints["POST /v1/office/write"] = "Create or edit Office document (.xlsx, .docx; <=10 MiB, atomic + binary checkpoint): {path, create_if_missing=false, ...}"
 
         caller_mode = (request.query_params.get("caller") or "").strip().lower()
         spec_payload: dict[str, Any] = {
@@ -1589,6 +1594,146 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         except PermissionError as e:
             audit_event(ctx, ip, "POST", "/v1/files/read_image", 403, {"error": str(e)})
             return _error_json(ctx, 403, str(e), hint=getattr(e, "hint", "Target a non-sensitive image inside WORKSPACE_ROOT."))
+        except FileNotFoundError as e:
+            return _error_json(ctx, 404, str(e))
+        except Exception as e:
+            return _error_json(ctx, 400, str(e))
+
+    async def handle_office_read(request: Request) -> JSONResponse:
+        ok, err = await _check_auth_async(ctx, request)
+        if not ok:
+            assert err is not None
+            return err
+        ip = _client_ip(ctx, request)
+        try:
+            body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
+            raw_path_val = body.get("path", "")
+            if not isinstance(raw_path_val, str):
+                return _error_json(ctx, 400, "'path' must be a string")
+            raw_path = raw_path_val.strip()
+            if not raw_path or raw_path == ".":
+                if not raw_path and not office_ops.has_office_read_support():
+                    audit_event(ctx, ip, "POST", "/v1/office/read", 501, {"reason": "office_dependency_missing"})
+                    return _error_json(
+                        ctx,
+                        501,
+                        "Optional Office/PDF dependencies are not installed",
+                        hint=office_ops.office_install_hint(),
+                    )
+                return _error_json(ctx, 400, "'path' must target an Office/PDF file (.xlsx, .docx, or .pdf)")
+            resolved, rel = resolve_workspace_path(ctx, raw_path, for_write=False, must_exist=False, reject_links=True)
+            res = await asyncio.to_thread(
+                office_ops.read_office_document,
+                resolved,
+                rel,
+                body,
+                redact_fn=ctx.redact,
+                max_output_chars=ctx.max_output_chars,
+            )
+            audit_event(
+                ctx,
+                ip,
+                "POST",
+                "/v1/office/read",
+                200,
+                {
+                    "path": rel,
+                    "format": res.get("format"),
+                    "bytes": res.get("bytes"),
+                    "truncated": bool(res.get("truncated")),
+                },
+            )
+            return JSONResponse(res)
+        except BodyTooLargeError as e:
+            return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
+        except office_ops.OfficeError as e:
+            audit_event(ctx, ip, "POST", "/v1/office/read", e.status_code, {"error": str(e), "code": e.code})
+            return _error_json(ctx, e.status_code, str(e), hint=e.hint)
+        except PermissionError as e:
+            audit_event(ctx, ip, "POST", "/v1/office/read", 403, {"error": str(e)})
+            return _error_json(ctx, 403, str(e), hint=getattr(e, "hint", "Target a non-sensitive file inside WORKSPACE_ROOT."))
+        except FileNotFoundError as e:
+            return _error_json(ctx, 404, str(e))
+        except Exception as e:
+            return _error_json(ctx, 400, str(e))
+
+    async def handle_office_write(request: Request) -> JSONResponse:
+        ok, err = await _check_auth_async(ctx, request)
+        if not ok:
+            assert err is not None
+            return err
+        ip = _client_ip(ctx, request)
+        w_err = _check_write_allowed(ctx, ip, "POST", "/v1/office/write")
+        if w_err is not None:
+            return w_err
+        caller = get_caller_identity(request)
+        try:
+            body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
+            raw_path_val = body.get("path", "")
+            if not isinstance(raw_path_val, str):
+                return _error_json(ctx, 400, "'path' must be a string")
+            raw_path = raw_path_val.strip()
+            if not raw_path or raw_path == ".":
+                if not raw_path and not office_ops.has_office_write_support():
+                    audit_event(ctx, ip, "POST", "/v1/office/write", 501, {"reason": "office_dependency_missing"})
+                    return _error_json(
+                        ctx,
+                        501,
+                        "Optional Office write dependencies (openpyxl / python-docx) are not installed",
+                        hint=office_ops.office_install_hint(),
+                    )
+                return _error_json(ctx, 400, "'path' must target an Office document (.xlsx or .docx)")
+            resolved, rel = resolve_workspace_path(ctx, raw_path, for_write=True, must_exist=False, reject_links=True)
+            ext = office_ops.validate_office_extension(resolved.suffix, for_write=True)
+            office_ops.ensure_format_dependency(ext)
+
+            def _locked_office_write() -> tuple[dict[str, Any], dict[str, Any]]:
+                with ctx.acquire_path_locks([resolved]):
+                    res_local = office_ops.write_office_document(
+                        resolved,
+                        rel,
+                        body,
+                        redact_fn=ctx.redact,
+                        checkpoint_fn=lambda: _safe_create_checkpoint(ctx, "office_write", [(resolved, rel)]),
+                    )
+                advisories_local = _collect_write_advisories(ctx, [rel], [resolved], caller)
+                return res_local, advisories_local
+
+            res, advisories = await asyncio.to_thread(_locked_office_write)
+            cp_id = res.get("checkpoint_id")
+            audit_event(
+                ctx,
+                ip,
+                "POST",
+                "/v1/office/write",
+                200,
+                {
+                    "path": rel,
+                    "format": res.get("format"),
+                    "bytes": res.get("bytes"),
+                    "created": bool(res.get("created")),
+                },
+            )
+            await asyncio.to_thread(
+                _record_auto_activity,
+                caller,
+                "office_write",
+                rel_paths=[rel],
+                summary=f"office_write {rel} ({res.get('bytes', 0)}B)",
+                ok=True,
+                checkpoint_id=str(cp_id or ""),
+            )
+            resp_payload = dict(res)
+            resp_payload.update(advisories)
+            return JSONResponse(resp_payload)
+        except BodyTooLargeError as e:
+            return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
+        except office_ops.OfficeError as e:
+            audit_event(ctx, ip, "POST", "/v1/office/write", e.status_code, {"error": str(e), "code": e.code})
+            return _error_json(ctx, e.status_code, str(e), hint=e.hint)
+        except PermissionError as e:
+            audit_event(ctx, ip, "POST", "/v1/office/write", 403, {"error": str(e)})
+            return _error_json(ctx, 403, str(e), hint=getattr(e, "hint", "Check target path is writable inside WORKSPACE_ROOT."))
         except FileNotFoundError as e:
             return _error_json(ctx, 404, str(e))
         except Exception as e:
@@ -3225,6 +3370,8 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         Route("/v1/files/read", handle_files_read, methods=["POST"]),
         Route("/v1/files/read_batch", handle_files_read_batch, methods=["POST"]),
         Route("/v1/files/read_image", handle_files_read_image, methods=["POST"]),
+        Route("/v1/office/read", handle_office_read, methods=["POST"]),
+        Route("/v1/office/write", handle_office_write, methods=["POST"]),
         Route("/v1/files/patch", handle_files_patch, methods=["POST"]),
         Route("/v1/files/patch_multi", handle_files_patch_multi, methods=["POST"]),
         Route("/v1/files/write", handle_files_write, methods=["POST"]),
@@ -3271,6 +3418,8 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         "files_read": handle_files_read,
         "files_read_batch": handle_files_read_batch,
         "files_read_image": handle_files_read_image,
+        "office_read": handle_office_read,
+        "office_write": handle_office_write,
         "files_patch": handle_files_patch,
         "files_patch_multi": handle_files_patch_multi,
         "files_write": handle_files_write,

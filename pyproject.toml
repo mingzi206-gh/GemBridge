@@ -40,6 +40,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+office = [
+    "openpyxl>=3.1",
+    "python-docx>=1.1",
+    "pypdf>=4.0",
+]
 dev = [
     "pytest>=8.0",
     "build",

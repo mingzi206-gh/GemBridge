@@ -29,6 +29,7 @@ from starlette.routing import Route
 from . import config as cfg
 from . import local_ui
 from . import mcp_server
+from . import office_ops
 from . import vision_bridge
 from .context import GatewayContext
 from .exec_policy import _find_rg_exec
@@ -568,6 +569,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "vision_model": str(snap.get("vision_model") or ""),
         "vision_has_api_key": bool(snap.get("vision_has_api_key", False)),
         "vision_auto": bool(snap.get("vision_auto", True)),
+        "office_support": office_ops.get_office_capabilities(),
         "memory_summary": memory_summary,
         "mcp_tools_count": native_cnt + bridged_cnt,
         "mcp_hub": hub_ui,

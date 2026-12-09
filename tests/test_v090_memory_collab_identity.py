@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from starlette.applications import Starlette
 
 from gateway import config as cfg
-from gateway import task_gateway
+from gateway import office_ops, task_gateway
 from gateway.collab_store import CollabStore
 from gateway.memory_store import MemoryStore
 
@@ -1253,12 +1253,13 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                         app, "POST", "/_local/api/pause", {"paused": False}, headers=ui_hdrs, port=port
                     )
 
-                    # --- 3. Hot-toggle builtin_memory_enabled (24 -> 23 -> 24) ---
+                    # --- 3. Hot-toggle builtin_memory_enabled (24 -> 23 -> 24, plus optional [office]) ---
+                    rw_off = int(office_ops.has_office_read_support()) + int(office_ops.has_office_write_support())
                     list_req = {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}}
                     st_t0, _, tl0 = await _asgi_json(app, "POST", "/mcp", list_req, headers=auth_hdr, port=port)
                     self.assertEqual(st_t0, 200)
                     names0 = {t["name"] for t in tl0["result"]["tools"]}
-                    self.assertEqual(len(names0), 24)
+                    self.assertEqual(len(names0), 24 + rw_off)
                     self.assertIn("memory_manage", names0)
                     self.assertIn("collab_board", names0)
 
@@ -1274,7 +1275,7 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                     st_t1, _, tl1 = await _asgi_json(app, "POST", "/mcp", list_req, headers=auth_hdr, port=port)
                     self.assertEqual(st_t1, 200)
                     names1 = {t["name"] for t in tl1["result"]["tools"]}
-                    self.assertEqual(len(names1), 23)
+                    self.assertEqual(len(names1), 23 + rw_off)
                     self.assertNotIn("memory_manage", names1)
                     self.assertIn("collab_board", names1)
 
@@ -1295,7 +1296,7 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                     st_t2, _, tl2 = await _asgi_json(app, "POST", "/mcp", list_req, headers=auth_hdr, port=port)
                     self.assertEqual(st_t2, 200)
                     names2 = {t["name"] for t in tl2["result"]["tools"]}
-                    self.assertEqual(len(names2), 24)
+                    self.assertEqual(len(names2), 24 + rw_off)
                     self.assertIn("memory_manage", names2)
 
                     # --- 4. Broad-root workspace_spec(include=['memory']) isolation ---
@@ -1366,7 +1367,7 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                     )
                     self.assertEqual(st_tl, 200)
                     nm_names = {t["name"] for t in tl_nm["result"]["tools"]}
-                    self.assertEqual(len(nm_names), 23)
+                    self.assertEqual(len(nm_names), 23 + rw_off)
                     self.assertNotIn("memory_manage", nm_names)
                     self.assertIn("collab_board", nm_names)
                     st_sp2, _, sp2 = await _asgi_json(

@@ -50,7 +50,13 @@ REPO_ROOT = Path(__file__).resolve().parent
 GATEWAY_DIR = REPO_ROOT / "gateway"
 
 from gateway import config as cfg
-from gateway import mcp_server
+from gateway import mcp_server, office_ops
+
+_OFFICE_RO_EXTRA = int(office_ops.has_office_read_support())
+_OFFICE_RW_EXTRA = _OFFICE_RO_EXTRA + int(office_ops.has_office_write_support())
+_EXP_RO_TOOLS = 15 + _OFFICE_RO_EXTRA
+_EXP_STD_TOOLS = 22 + _OFFICE_RW_EXTRA
+_EXP_POW_TOOLS = 24 + _OFFICE_RW_EXTRA
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -635,7 +641,7 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
         "local_http_check", "exec_tool", "job_submit", "job_status", "job_list", "job_cancel",
         "checkpoints_manage", "memory_manage", "collab_board", "shell_exec", "proc_manage",
     }
-    if st_l != 200 or len(tools) != 24 or not required_power_tools.issubset(tool_names):
+    if st_l != 200 or len(tools) != _EXP_POW_TOOLS or not required_power_tools.issubset(tool_names):
         return False, f"tools_list={st_l} count={len(tools)} names={sorted(tool_names)}"
 
     # Power default: shell_exec works with env isolation & redaction, cwd escape still blocked
@@ -1257,7 +1263,7 @@ def _check_local_dashboard_and_pause(base: str, api_token: str, workspace_root: 
 
     st_ov, _, raw_ov = _http_raw(base, "GET", "/_local/api/overview")
     ov_obj = json.loads(raw_ov) if st_ov == 200 else {}
-    if st_ov != 200 or api_token in raw_ov or ov_obj.get("mcp_tools_count") != 24 or ov_obj.get("security_profile") != "power":
+    if st_ov != 200 or api_token in raw_ov or ov_obj.get("mcp_tools_count") != _EXP_POW_TOOLS or ov_obj.get("security_profile") != "power":
         return False, f"ui_overview={st_ov} {raw_ov[:180]}"
 
     m_csrf = re.search(r'const UI_CSRF = "([^"]+)"', html_ui)
@@ -1333,20 +1339,20 @@ def _check_local_dashboard_and_pause(base: str, api_token: str, workspace_root: 
         std_tools = len((tl_std.get("result") or {}).get("tools") or [])
         st_sh_std, _, _ = _req(base, api_token, "POST", "/v1/shell", {"command": "echo no"})
         st_ag_std, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": "AGENTS.md", "content": "x", "overwrite": True})
-        if st_c_std != 200 or std_tools != 22 or st_sh_std != 403 or st_ag_std != 403:
+        if st_c_std != 200 or std_tools != _EXP_STD_TOOLS or st_sh_std != 403 or st_ag_std != 403:
             return False, f"hot_std cfg={st_c_std} tools={std_tools} sh={st_sh_std} agents={st_ag_std}"
 
         st_c_ro, _ = _ui_post("/_local/api/config", {"security_profile": "readonly"})
         _, tl_ro = _mcp({"jsonrpc": "2.0", "id": 802, "method": "tools/list", "params": {}})
         ro_tools = len((tl_ro.get("result") or {}).get("tools") or [])
         st_w_ro, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": "_ro_no.txt", "content": "x"})
-        if st_c_ro != 200 or ro_tools != 15 or st_w_ro != 403:
+        if st_c_ro != 200 or ro_tools != _EXP_RO_TOOLS or st_w_ro != 403:
             return False, f"hot_ro cfg={st_c_ro} tools={ro_tools} w={st_w_ro}"
 
         st_c_pow, _ = _ui_post("/_local/api/config", {"security_profile": "power"})
         _, tl_pow = _mcp({"jsonrpc": "2.0", "id": 803, "method": "tools/list", "params": {}})
         pow_tools = len((tl_pow.get("result") or {}).get("tools") or [])
-        if st_c_pow != 200 or pow_tools != 24:
+        if st_c_pow != 200 or pow_tools != _EXP_POW_TOOLS:
             return False, f"hot_pow cfg={st_c_pow} tools={pow_tools}"
     finally:
         _ui_post("/_local/api/config", {"security_profile": "power"})
@@ -1475,7 +1481,7 @@ def _check_local_dashboard_and_pause(base: str, api_token: str, workspace_root: 
 
             st_hd, _ = _ui_post("/_local/api/hub/mockhub/delete", {})
             _, tl_post = _mcp({"jsonrpc": "2.0", "id": 857, "method": "tools/list", "params": {}})
-            if st_hd != 200 or len((tl_post.get("result") or {}).get("tools") or []) != 24:
+            if st_hd != 200 or len((tl_post.get("result") or {}).get("tools") or []) != _EXP_POW_TOOLS:
                 return False, f"hub_delete={st_hd} tools={len((tl_post.get('result') or {}).get('tools') or [])}"
         finally:
             _ui_post("/_local/api/pause", {"paused": False})
@@ -1592,7 +1598,7 @@ def _check_readonly_and_extra_roots(workspace_root: Path) -> tuple[bool, str]:
                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
             )
             tnames = {t.get("name") for t in json.loads(raw_tl).get("result", {}).get("tools", [])}
-            if st_tl != 200 or len(tnames) != 15 or not {"files_search_batch", "memory_manage", "collab_board"}.issubset(tnames) or bool(tnames & {"files_write", "files_patch", "files_delete", "shell_exec", "job_submit", "desktop_handoff"}):
+            if st_tl != 200 or len(tnames) != _EXP_RO_TOOLS or not {"files_search_batch", "memory_manage", "collab_board"}.issubset(tnames) or bool(tnames & {"files_write", "files_patch", "files_delete", "office_write", "shell_exec", "job_submit", "desktop_handoff"}):
                 return False, f"ro_mcp_tools={len(tnames)} {sorted(tnames)}"
 
             return True, "ro_spec+403_writes+git_status_200+15_ro_tools+extra_mount_docs_jailed"
@@ -1684,7 +1690,7 @@ def _check_standard_mode(workspace_root: Path) -> tuple[bool, str]:
                 or st_ag != 403
                 or st_gp != 403
                 or st_tl != 200
-                or len(tnames) != 22
+                or len(tnames) != _EXP_STD_TOOLS
                 or "files_search_batch" not in tnames
                 or "checkpoints_manage" not in tnames
                 or "memory_manage" not in tnames
@@ -1894,7 +1900,7 @@ def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
             tools = b_l.get("result", {}).get("tools", [])
             tmap = {t.get("name"): t for t in tools}
             job_enum = ((tmap.get("job_submit") or {}).get("inputSchema") or {}).get("properties", {}).get("tool", {}).get("enum", [])
-            if st_l != 200 or len(tools) != 24 or not {"files_search_batch", "checkpoints_manage", "memory_manage", "collab_board", "shell_exec", "proc_manage"}.issubset(tmap) or "shell" not in job_enum:
+            if st_l != 200 or len(tools) != _EXP_POW_TOOLS or not {"files_search_batch", "checkpoints_manage", "memory_manage", "collab_board", "shell_exec", "proc_manage"}.issubset(tmap) or "shell" not in job_enum:
                 return False, f"tools_list={st_l} count={len(tools)} job_enum={job_enum}"
 
             # Sync shell_exec + env isolation + secret redaction
@@ -1998,6 +2004,137 @@ def _check_ui_inline_js_node(base: str) -> tuple[bool, str]:
             if res.returncode != 0:
                 return False, f"block_{idx}_syntax_error: {(res.stderr or res.stdout).strip()[:200]}"
     return True, f"csp_nonce_ok+node_check_ok({len(blocks)}_blocks)"
+
+
+def _check_office_optional_e2e(base: str, api_token: str, workspace_root: Path) -> tuple[bool, str]:
+    """Verify optional gembridge[office] graceful 501 absence in 2-dep core OR full roundtrip+rollback when installed."""
+    st_tl, _, raw_tl = _http_raw(
+        base,
+        "POST",
+        "/mcp",
+        body_bytes=json.dumps({"jsonrpc": "2.0", "id": 980, "method": "tools/list", "params": {}}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_token}"},
+    )
+    if st_tl != 200:
+        return False, f"tools_list={st_tl}"
+    tnames = {t.get("name") for t in (json.loads(raw_tl).get("result") or {}).get("tools") or []}
+
+    # Path escape & macro rejection must ALWAYS hold regardless of whether [office] is installed
+    st_esc, _, _ = _req(base, api_token, "POST", "/v1/office/read", {"path": "../escape.xlsx"})
+    st_mac, _, _ = _req(base, api_token, "POST", "/v1/office/read", {"path": "macro.xlsm"})
+    if st_esc != 403 or st_mac != 400:
+        return False, f"guardrails esc={st_esc} macro={st_mac}"
+
+    if not office_ops.has_office_read_support():
+        if "office_read" in tnames or "office_write" in tnames or len(tnames) != 24:
+            return False, f"unexpected_office_tools={sorted(tnames)}"
+        st_r501, r501, _ = _req(base, api_token, "POST", "/v1/office/read", {"path": "sample.xlsx"})
+        st_w501, w501, _ = _req(
+            base,
+            api_token,
+            "POST",
+            "/v1/office/write",
+            {"path": "sample.docx", "create_if_missing": True, "paragraphs": ["hello"]},
+        )
+        hint_r = str(r501.get("hint") or "")
+        hint_w = str(w501.get("hint") or "")
+        if (
+            st_r501 != 501
+            or st_w501 != 501
+            or 'pip install "gembridge[office]"' not in hint_r
+            or 'pip install "gembridge[office]"' not in hint_w
+        ):
+            return False, f"core_501 r={st_r501} w={st_w501} hint_r={hint_r!r}"
+        return True, "core_2dep_24_tools+501_install_hint+403_jail+400_macro"
+
+    # Full or partial [office] environment
+    if "office_read" not in tnames:
+        return False, "office_read_missing_when_installed"
+    if office_ops.has_office_write_support() and "office_write" not in tnames:
+        return False, "office_write_missing_when_installed"
+
+    rel_x = "_verify_office_probe.xlsx"
+    rel_d = "_verify_office_probe.docx"
+    rel_p = "_verify_office_probe.pdf"
+    fake_sk = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+    try:
+        if office_ops.has_openpyxl():
+            st_xc, _, _ = _req(
+                base,
+                api_token,
+                "POST",
+                "/v1/office/write",
+                {"path": rel_x, "create_if_missing": True, "sheet": "Verify", "values": [["K", "V"], ["A", 10]]},
+            )
+            st_xe, xe, _ = _req(
+                base,
+                api_token,
+                "POST",
+                "/v1/office/write",
+                {"path": rel_x, "sheet": "Verify", "cells": {"B2": 99, "C2": fake_sk}},
+            )
+            st_xr, xr, _ = _req(base, api_token, "POST", "/v1/office/read", {"path": rel_x, "sheet": "Verify"})
+            cp_xe = (xe or {}).get("checkpoint_id") or ""
+            st_xrest, _, _ = _req(base, api_token, "POST", f"/v1/checkpoints/{cp_xe}/restore", {})
+            st_xr2, xr2, _ = _req(base, api_token, "POST", "/v1/office/read", {"path": rel_x, "sheet": "Verify"})
+            if (
+                st_xc != 200
+                or st_xe != 200
+                or st_xr != 200
+                or xr.get("rows", [[], [None, None]])[1][1] != 99
+                or fake_sk in json.dumps(xr)
+                or st_xrest != 200
+                or st_xr2 != 200
+                or xr2.get("rows", [[], [None, None]])[1][1] != 10
+            ):
+                return False, f"xlsx_rt xc={st_xc} xe={st_xe} xr={st_xr} rest={st_xrest} xr2={xr2}"
+
+        if office_ops.has_docx():
+            st_dc, _, _ = _req(
+                base,
+                api_token,
+                "POST",
+                "/v1/office/write",
+                {"path": rel_d, "create_if_missing": True, "paragraphs": ["Line 1", "Line 2"]},
+            )
+            st_de, de, _ = _req(
+                base,
+                api_token,
+                "POST",
+                "/v1/office/write",
+                {"path": rel_d, "operations": [{"action": "replace_paragraph", "index": 0, "text": f"Edited {fake_sk}"}]},
+            )
+            st_dr, dr, _ = _req(base, api_token, "POST", "/v1/office/read", {"path": rel_d})
+            cp_de = (de or {}).get("checkpoint_id") or ""
+            st_drest, _, _ = _req(base, api_token, "POST", f"/v1/checkpoints/{cp_de}/restore", {})
+            st_dr2, dr2, _ = _req(base, api_token, "POST", "/v1/office/read", {"path": rel_d})
+            if (
+                st_dc != 200
+                or st_de != 200
+                or st_dr != 200
+                or fake_sk in json.dumps(dr)
+                or st_drest != 200
+                or st_dr2 != 200
+                or (dr2.get("paragraphs") or [{}])[0].get("text") != "Line 1"
+            ):
+                return False, f"docx_rt dc={st_dc} de={st_de} dr={st_dr} rest={st_drest} dr2={dr2}"
+
+        if office_ops.has_pypdf():
+            import pypdf
+
+            pw = pypdf.PdfWriter()
+            pw.add_blank_page(width=200, height=200)
+            with open(workspace_root / rel_p, "wb") as pfh:
+                pw.write(pfh)
+            st_pr, pr, _ = _req(base, api_token, "POST", "/v1/office/read", {"path": rel_p})
+            if st_pr != 200 or pr.get("total_pages") != 1:
+                return False, f"pdf_rt pr={st_pr} body={pr}"
+    finally:
+        (workspace_root / rel_x).unlink(missing_ok=True)
+        (workspace_root / rel_d).unlink(missing_ok=True)
+        (workspace_root / rel_p).unlink(missing_ok=True)
+
+    return True, f"office_enabled_tools={len(tnames)}+xlsx_docx_pdf_roundtrip_redaction_and_binary_rollback"
 
 
 def _check_wave2_e2e(
@@ -2378,11 +2515,11 @@ def _check_wave2_e2e(
             st_dh0 != 403
             or st_dh_on != 200
             or "desktop_handoff" not in dh_names
-            or len(dh_names) != 25
+            or len(dh_names) != (_EXP_POW_TOOLS + 1)
             or st_cr0 != 403
             or st_dh_off != 200
             or "desktop_handoff" in off_names
-            or len(off_names) != 24
+            or len(off_names) != _EXP_POW_TOOLS
         ):
             return False, f"desktop_handoff dh0={st_dh0} on={st_dh_on} n_on={len(dh_names)} cr0={st_cr0} off={st_dh_off} n_off={len(off_names)}"
     finally:
@@ -2877,6 +3014,8 @@ def main(argv: list[str] | None = None) -> None:
             check("wave2_speed_security_pairing_desktop_presets_sse_e2e", ok_w2, detail_w2)
             ok_uijs, detail_uijs = _check_ui_inline_js_node(base)
             check("ui_inline_js_csp_and_node_check", ok_uijs, detail_uijs)
+            ok_off, detail_off = _check_office_optional_e2e(base, token, workspace_root)
+            check("optional_office_pack_e2e", ok_off, detail_off)
 
         # --- 8. Rightmost XFF spoof 429 + throttled valid-token recovery ---
         test_client_ip = "203.0.113.9"
