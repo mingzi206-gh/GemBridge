@@ -81,11 +81,15 @@ MCP_SERVER_NAME = "gembridge"
 log = logging.getLogger("gembridge.mcp")
 MCP_SERVER_VERSION = str(_PKG_VERSION or "0.9.5")
 
-SSE_MAX_GLOBAL_STREAMS = 8
-SSE_MAX_SESSION_STREAMS = 2
+SSE_MAX_GLOBAL_STREAMS = 64
+SSE_MAX_SESSION_STREAMS = 8
 SSE_PING_INTERVAL_S = 15.0
+MAX_ISSUED_SESSIONS = 1024
+UNAUTH_DELETE_RATE_WINDOW_S = 60.0
+UNAUTH_DELETE_MAX_PER_WINDOW = 30
 
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SERVER_ISSUED_SESSION_ID_RE = re.compile(r"^lagk_mcp_[0-9a-f]{24,32}$")
 _SAFE_CLIENT_HDR_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 MAX_SESSION_CLIENT_NAMES = 256
 
@@ -107,13 +111,29 @@ class MCPNotificationHub:
     def subscribe(self, session_key: str) -> asyncio.Queue[str | None] | None:
         loop = asyncio.get_running_loop()
         q: asyncio.Queue[str | None] = asyncio.Queue(maxsize=32)
+        evicted: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None], str]] = []
         with self._lock:
-            if len(self._subscribers) >= self.max_global:
-                return None
-            sess_count = sum(1 for _, _, sk in self._subscribers if sk == session_key)
-            if sess_count >= self.max_per_session:
-                return None
+            sess_indices = [idx for idx, (_, _, sk) in enumerate(self._subscribers) if sk == session_key]
+            excess_sess = len(sess_indices) - self.max_per_session + 1
+            if excess_sess > 0:
+                to_drop = set(sess_indices[:excess_sess])
+                kept: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None], str]] = []
+                for idx, item in enumerate(self._subscribers):
+                    if idx in to_drop:
+                        evicted.append(item)
+                    else:
+                        kept.append(item)
+                self._subscribers = kept
+            while len(self._subscribers) >= self.max_global:
+                evicted.append(self._subscribers.pop(0))
             self._subscribers.append((loop, q, session_key))
+        for ev_loop, ev_q, _ in evicted:
+            if ev_loop.is_closed():
+                continue
+            try:
+                ev_loop.call_soon_threadsafe(self._enqueue, ev_q, None)
+            except RuntimeError:
+                pass
         return q
 
     def unsubscribe(self, queue: asyncio.Queue[str | None]) -> None:
@@ -157,13 +177,19 @@ class MCPNotificationHub:
                 pass
         return sent
 
-    def close_session(self, session_id: str) -> int:
+    def close_session(self, session_id: str, *, sid_only: bool = False) -> int:
         key = (session_id or "").strip()
         if not key:
             return 0
-        accepted_keys = {key}
-        if not key.startswith(("sid:", "ip:")):
-            accepted_keys.add(f"sid:{key}")
+        if sid_only:
+            if key.startswith("ip:"):
+                return 0
+            sid_key = key if key.startswith("sid:") else f"sid:{key}"
+            accepted_keys = {sid_key}
+        else:
+            accepted_keys = {key}
+            if not key.startswith(("sid:", "ip:")):
+                accepted_keys.add(f"sid:{key}")
         with self._lock:
             targets = [item for item in self._subscribers if item[2] in accepted_keys]
             if targets:
@@ -952,9 +978,8 @@ def build_mcp_and_oauth_routes(
 ) -> list[Route]:
     """Build Starlette routes for RFC 9728 / RFC 8414 / OAuth 2.1 PKCE / DCR + MCP Streamable HTTP & SSE."""
     notify_hub = notification_hub or MCPNotificationHub()
-    add_revoke_cb = getattr(oauth_store, "add_on_revoke_callback", None)
-    if callable(add_revoke_cb):
-        add_revoke_cb(notify_hub.close_all)
+    _issued_sessions_lock = threading.Lock()
+    _issued_sessions: collections.OrderedDict[str, float] = collections.OrderedDict()
     if mcp_hub is not None:
         setter = getattr(mcp_hub, "set_on_tools_changed", None)
         if callable(setter):
@@ -967,6 +992,32 @@ def build_mcp_and_oauth_routes(
 
     _session_clients_lock = threading.Lock()
     _session_clients: collections.OrderedDict[tuple[str, str], str] = collections.OrderedDict()
+
+    def _on_oauth_revoke() -> None:
+        notify_hub.close_all()
+        with _issued_sessions_lock:
+            _issued_sessions.clear()
+        with _session_clients_lock:
+            _session_clients.clear()
+
+    add_revoke_cb = getattr(oauth_store, "add_on_revoke_callback", None)
+    if callable(add_revoke_cb):
+        add_revoke_cb(_on_oauth_revoke)
+
+    def _remember_issued_session(session_id: str) -> None:
+        if not session_id or not _SERVER_ISSUED_SESSION_ID_RE.match(session_id):
+            return
+        with _issued_sessions_lock:
+            _issued_sessions[session_id] = time.monotonic()
+            _issued_sessions.move_to_end(session_id)
+            while len(_issued_sessions) > MAX_ISSUED_SESSIONS:
+                _issued_sessions.popitem(last=False)
+
+    def _consume_issued_session(session_id: str) -> bool:
+        if not session_id:
+            return False
+        with _issued_sessions_lock:
+            return _issued_sessions.pop(session_id, None) is not None
 
     def _extract_token_fp(request: Request) -> str:
         raw_auth = (request.headers.get("authorization") or "").strip()
@@ -1018,6 +1069,14 @@ def build_mcp_and_oauth_routes(
             return
         with _session_clients_lock:
             _session_clients.pop((tfp, session_id), None)
+
+    def _forget_session_by_id(session_id: str) -> None:
+        if not session_id:
+            return
+        with _session_clients_lock:
+            stale_keys = [k for k in _session_clients if k[1] == session_id]
+            for k in stale_keys:
+                _session_clients.pop(k, None)
 
     async def _run_check_auth(request: Request) -> tuple[bool, JSONResponse | None]:
         if check_auth_async is not None:
@@ -1895,7 +1954,8 @@ def build_mcp_and_oauth_routes(
         if method == "initialize":
             req_ver = str(params.get("protocolVersion") or "").strip()
             neg_ver = req_ver if req_ver in SUPPORTED_MCP_VERSIONS else SUPPORTED_MCP_VERSIONS[0]
-            session_id = f"lagk_mcp_{secrets.token_hex(12)}"
+            session_id = f"lagk_mcp_{secrets.token_hex(16)}"
+            _remember_issued_session(session_id)
             _remember_session_client_name(orig_request, session_id, params)
             st = _runtime_state()
             result = {
@@ -2312,9 +2372,72 @@ def build_mcp_and_oauth_routes(
             on_cleanup=lambda: notify_hub.unsubscribe(queue),
         )
 
+    _unauth_delete_rate_lock = threading.Lock()
+    _unauth_delete_hits: dict[str, collections.deque[float]] = {}
+    _unauth_delete_audit_lock = threading.Lock()
+    _unauth_delete_audit_last: dict[str, float] = {}
+
+    def _is_unauth_delete_rate_limited(ip: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - UNAUTH_DELETE_RATE_WINDOW_S
+        with _unauth_delete_rate_lock:
+            dq = _unauth_delete_hits.get(ip)
+            if dq is None:
+                if len(_unauth_delete_hits) >= 1024:
+                    stale_ips = [k for k, v in _unauth_delete_hits.items() if not v or v[-1] < cutoff]
+                    for k in stale_ips:
+                        _unauth_delete_hits.pop(k, None)
+                    if len(_unauth_delete_hits) >= 1024:
+                        _unauth_delete_hits.clear()
+                dq = collections.deque()
+                _unauth_delete_hits[ip] = dq
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if len(dq) >= UNAUTH_DELETE_MAX_PER_WINDOW:
+                return True
+            dq.append(now)
+            return False
+
+    def _audit_unauth_delete_noop(ip: str) -> None:
+        now = time.monotonic()
+        with _unauth_delete_audit_lock:
+            last = _unauth_delete_audit_last.get(ip, 0.0)
+            if now - last < 60.0:
+                return
+            if len(_unauth_delete_audit_last) >= 256:
+                cutoff = now - 60.0
+                for k in [k for k, v in _unauth_delete_audit_last.items() if v < cutoff]:
+                    _unauth_delete_audit_last.pop(k, None)
+                if len(_unauth_delete_audit_last) >= 256:
+                    _unauth_delete_audit_last.clear()
+            _unauth_delete_audit_last[ip] = now
+        audit_event(ip, "DELETE", "/mcp", 204, {"unauth_teardown": True, "closed_streams": 0})
+
     async def handle_mcp_delete(request: Request) -> Response:
         if not request.headers.get("authorization", "").strip():
-            return _unauth_discovery_401(request)
+            raw_sid = request.headers.get("mcp-session-id", "").strip()
+            if not _SERVER_ISSUED_SESSION_ID_RE.match(raw_sid):
+                return _unauth_discovery_401(request)
+            ip = client_ip(request)
+            if is_ip_rate_limited(ip) or _is_unauth_delete_rate_limited(ip):
+                return _no_store_json(
+                    {"ok": False, "error": "Too many requests"},
+                    status_code=429,
+                    headers={"Retry-After": "60"},
+                    request=request,
+                    allow_methods="POST, GET, HEAD, DELETE, OPTIONS",
+                )
+            closed = 0
+            if _consume_issued_session(raw_sid):
+                _forget_session_by_id(raw_sid)
+                closed = notify_hub.close_session(f"sid:{raw_sid}", sid_only=True)
+            if closed > 0:
+                audit_event(ip, "DELETE", "/mcp", 204, {"unauth_teardown": True, "closed_streams": closed})
+            else:
+                _audit_unauth_delete_noop(ip)
+            hdrs = _cors_headers(request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")
+            hdrs["Cache-Control"] = "no-store"
+            return Response(status_code=204, headers=hdrs)
         _attach_session_client_name(request)
         ok, err = await _run_check_auth(request)
         if not ok:
@@ -2324,6 +2447,7 @@ def build_mcp_and_oauth_routes(
         existing_sid = raw_sid if _SAFE_SESSION_ID_RE.match(raw_sid) else ""
         if existing_sid:
             _forget_session_client_name(request, existing_sid)
+            _consume_issued_session(existing_sid)
         closed = notify_hub.close_session(existing_sid) if existing_sid else 0
         audit_event(client_ip(request), "DELETE", "/mcp", 200, {"session_id": existing_sid, "closed_streams": closed})
         return _no_store_json({"ok": True, "closed_streams": closed}, request=request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")

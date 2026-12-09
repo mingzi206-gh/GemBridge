@@ -48,6 +48,7 @@ MAX_SYNC_TIMEOUT = 30
 MAX_JOB_TIMEOUT = 600
 MAX_CONCURRENT_JOBS = 3
 MAX_CONCURRENT_SYNC = 6
+DEFAULT_LIMIT_CONCURRENCY = 256
 MAX_QUEUED_JOBS = 20
 JOB_RETENTION_DAYS = 7
 JOB_MAX_FINISHED_ROWS = 500
@@ -359,6 +360,7 @@ class GatewayContext:
     job_max_finished_rows: int = JOB_MAX_FINISHED_ROWS
 
     trusted_proxy_hops: int = 1
+    limit_concurrency: int = DEFAULT_LIMIT_CONCURRENCY
     protect_subdir_governance: bool = False
     allow_setup_ui: bool = False
     search_engine_pref: str = "auto"
@@ -699,6 +701,24 @@ def init_context(
         4 * 1024 * 1024,
     )
     trusted_proxy_hops = _get_int("TASK_GATEWAY_TRUSTED_PROXY_HOPS", 1, 0, 10)
+    sse_max_global = _get_int(
+        "TASK_GATEWAY_SSE_MAX_GLOBAL",
+        mcp_server.SSE_MAX_GLOBAL_STREAMS,
+        4,
+        256,
+    )
+    sse_max_per_session = _get_int(
+        "TASK_GATEWAY_SSE_MAX_PER_SESSION",
+        mcp_server.SSE_MAX_SESSION_STREAMS,
+        1,
+        32,
+    )
+    limit_concurrency = _get_int(
+        "TASK_GATEWAY_LIMIT_CONCURRENCY",
+        DEFAULT_LIMIT_CONCURRENCY,
+        64,
+        1024,
+    )
     protect_subdir_governance = _get_bool("TASK_GATEWAY_PROTECT_SUBDIR_GOVERNANCE", False)
     allow_setup_ui = _get_bool("TASK_GATEWAY_ALLOW_SETUP_UI", False)
 
@@ -771,7 +791,7 @@ def init_context(
 
     main_log, audit_log_inst, logger_names = _create_isolated_loggers(log_dir, audit_log)
     oauth_store = mcp_server.OAuthStore(oauth_db, runtime.get_api_token())
-    notify_hub = mcp_server.MCPNotificationHub()
+    notify_hub = mcp_server.MCPNotificationHub(max_global=sse_max_global, max_per_session=sse_max_per_session)
 
     ctx = GatewayContext(
         script_dir=SCRIPT_DIR,
@@ -799,6 +819,7 @@ def init_context(
         collab=None,
         max_file_write_bytes=max_file_write_bytes,
         trusted_proxy_hops=trusted_proxy_hops,
+        limit_concurrency=limit_concurrency,
         protect_subdir_governance=protect_subdir_governance,
         allow_setup_ui=allow_setup_ui,
         search_engine_pref=search_engine_pref,
