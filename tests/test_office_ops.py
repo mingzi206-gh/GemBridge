@@ -378,10 +378,10 @@ class TestOfficeOptionalSupport(unittest.TestCase):
                         zf.writestr(f"e/{i}.txt", "x")
                 (ws / "many_entries.xlsx").write_bytes(many_buf.getvalue())
 
-                # Streamed decompression ratio zip bomb (> 100 MiB uncompressed from ~105 KiB deflate)
+                # Streamed decompression ratio zip bomb (> 32 MiB uncompressed from ~35 KiB deflate)
                 bomb_buf = io.BytesIO()
                 with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    zf.writestr("xl/sharedStrings.xml", b"0" * (101 * 1024 * 1024))
+                    zf.writestr("xl/sharedStrings.xml", b"0" * (33 * 1024 * 1024))
                 self.assertLess(len(bomb_buf.getvalue()), 512 * 1024)
                 (ws / "deflate_bomb.xlsx").write_bytes(bomb_buf.getvalue())
 
@@ -975,6 +975,208 @@ class TestOfficeOptionalSupport(unittest.TestCase):
             self.assertEqual(res["total_pages"], 0)
             self.assertNotIn(secret_tok, res["path"])
             self.assertIn("[REDACTED]", res["path"])
+
+    def test_security_and_codesimple_round2_regressions(self) -> None:
+        def _zip_bytes(entries: dict[str, bytes]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for name, data in entries.items():
+                    zf.writestr(name, data)
+            return buf.getvalue()
+
+        # 1. Spoofed file_size=1 streamed zip-bomb (header lies, streamed decompressor catches 3 MiB > 2 MiB)
+        bomb_raw = _zip_bytes({"xl/sharedStrings.xml": b"0" * (3 * 1024 * 1024)})
+        orig_infolist = zipfile.ZipFile.infolist
+        orig_open = zipfile.ZipFile.open
+
+        def _spoofed_infolist(zf_self: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+            infos = orig_infolist(zf_self)
+            for info in infos:
+                info.file_size = 1
+            return infos
+
+        def _real_open(zf_self: zipfile.ZipFile, name: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            if isinstance(name, zipfile.ZipInfo):
+                name.file_size = 3 * 1024 * 1024
+            return orig_open(zf_self, name, mode, *args, **kwargs)
+
+        with (
+            mock.patch.object(zipfile.ZipFile, "infolist", _spoofed_infolist),
+            mock.patch.object(zipfile.ZipFile, "open", _real_open),
+        ):
+            with self.assertRaises(office_ops.OfficePayloadTooLargeError) as ctx_bomb:
+                office_ops._validate_magic_and_archive(bomb_raw, ".xlsx", max_uncompressed_bytes=2 * 1024 * 1024)
+            self.assertIn("decompressed stream", str(ctx_bomb.exception))
+
+        # 2. XML character-reference bypass in .rels & active paths / content types
+        encoded_ext_rels = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" '
+            b'Target="https://evil.example/t.dotm" TargetMode="&#x45;xternal"/>'
+            b"</Relationships>"
+        )
+        with self.assertRaises(office_ops.OfficeValidationError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"word/_rels/settings.xml.rels": encoded_ext_rels}), ".docx")
+
+        bad_ct = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            b'<Override PartName="/xl/custom.bin" ContentType="application/vnd.ms-excel.vbaData+xml"/>'
+            b"</Types>"
+        )
+        with self.assertRaises(office_ops.OfficeValidationError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"[Content_Types].xml": bad_ct}), ".xlsx")
+
+        for active_path in ("xl/externalLinks/externalLink1.xml", "xl/vbaData.xml"):
+            with self.subTest(active_path=active_path):
+                with self.assertRaises(office_ops.OfficeValidationError):
+                    office_ops._validate_magic_and_archive(_zip_bytes({active_path: b"<x/>"}), ".xlsx")
+
+        # Internal .rels with blocked active/external Type, empty .rels, oversized meta-XML, and compat alias
+        self.assertEqual(
+            office_ops.MAX_OFFICE_ZIP_UNCOMPRESSED_BYTES,
+            office_ops.MAX_OFFICE_ZIP_READ_UNCOMPRESSED_BYTES,
+        )
+        for bad_internal_type in ("externalLink", "macrosheet", "attachedTemplate"):
+            with self.subTest(internal_rel_type=bad_internal_type):
+                internal_rels = (
+                    b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    + f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{bad_internal_type}" Target="target.xml"/>'.encode()
+                    + b"</Relationships>"
+                )
+                with self.assertRaises(office_ops.OfficeValidationError):
+                    office_ops._validate_magic_and_archive(_zip_bytes({"xl/_rels/workbook.xml.rels": internal_rels}), ".xlsx")
+        with self.assertRaises(office_ops.OfficeValidationError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"word/_rels/document.xml.rels": b""}), ".docx")
+        # XML namespace-attribute shadowing in .rels must be rejected
+        shadowed_rels = (
+            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships" xmlns:x="urn:x">'
+            b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" '
+            b'x:Type="safe" Target="https://evil.example/t.dotm" TargetMode="External" x:TargetMode="Internal"/>'
+            b"</Relationships>"
+        )
+        with self.assertRaises(office_ops.OfficeValidationError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"word/_rels/settings.xml.rels": shadowed_rels}), ".docx")
+        with self.assertRaises(office_ops.OfficeValidationError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"[Content_Types].xml": b"<WrongRoot/>"}), ".xlsx")
+        huge_rels = (
+            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + (b" " * (office_ops._OOXML_META_XML_MAX_BYTES + 1024))
+            + b"</Relationships>"
+        )
+        with self.assertRaises(office_ops.OfficePayloadTooLargeError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"word/_rels/document.xml.rels": huge_rels}), ".docx")
+
+        # 3. Formula/DDE prefix hardening (leading space, newline, BOM, NBSP, fullwidth)
+        for bad_formula in (" =1+1", "\n=CMD|' /C calc'!A0", "\ufeff=1+1", "\u00a0+1", "\uff1d1+1", "\x00safe"):
+            with self.subTest(bad_formula=bad_formula):
+                with self.assertRaises(office_ops.OfficeValidationError):
+                    office_ops._validate_write_scalar(bad_formula)
+        self.assertEqual(office_ops._validate_write_scalar(-42), -42)
+        self.assertEqual(office_ops._validate_write_scalar(-3.14), -3.14)
+
+        # 4. Excel read truncation + XFD sparse read + write sheet/empty-row bounds
+        if office_ops.has_openpyxl():
+            # Sheet name validation (>31 chars & formula prefix)
+            with self.assertRaises(office_ops.OfficeValidationError):
+                office_ops._apply_xlsx_edits(
+                    None,
+                    {"sheet": "S" * 32, "cells": {"A1": "x"}},
+                    create_if_missing=True,
+                    redact_fn=lambda s: s,
+                )
+            with self.assertRaises(office_ops.OfficeValidationError):
+                office_ops._apply_xlsx_edits(
+                    None,
+                    {"sheet": "=BadSheet", "cells": {"A1": "x"}},
+                    create_if_missing=True,
+                    redact_fn=lambda s: s,
+                )
+            # Empty-row append_rows cannot bypass _EXCEL_MAX_CELLS_UPDATED
+            with self.assertRaises(office_ops.OfficePayloadTooLargeError):
+                office_ops._apply_xlsx_edits(
+                    None,
+                    {"append_rows": [[] for _ in range(50_001)]},
+                    create_if_missing=True,
+                    redact_fn=lambda s: s,
+                )
+
+            # Truncation bug fix: ["X"*500] + [12345]*20 with char_limit=500 must truncate
+            xlsx_trunc, _ = office_ops._apply_xlsx_edits(
+                None,
+                {"values": [["X" * 500] + [12345] * 20]},
+                create_if_missing=True,
+                redact_fn=lambda s: s,
+            )
+            read_trunc = office_ops._read_xlsx_bytes(
+                xlsx_trunc, "trunc.xlsx", {}, redact_fn=lambda s: s, char_limit=500
+            )
+            self.assertTrue(read_trunc["truncated"])
+            self.assertEqual(len(read_trunc["rows"]), 1)
+            self.assertLess(len(read_trunc["rows"][0]), 21)
+
+            # Sparse XFD column DoS bound
+            xlsx_sparse, _ = office_ops._apply_xlsx_edits(
+                None,
+                {"cells": {"A1": "near", "XFD1": "far"}},
+                create_if_missing=True,
+                redact_fn=lambda s: s,
+            )
+            read_sparse = office_ops._read_xlsx_bytes(
+                xlsx_sparse, "sparse.xlsx", {"max_cols": 5, "max_rows": 5}, redact_fn=lambda s: s, char_limit=4000
+            )
+            self.assertTrue(read_sparse["truncated"])
+            self.assertEqual(len(read_sparse["rows"][0]), 5)
+            self.assertEqual(read_sparse["rows"][0][0], "near")
+
+            # Small 2x2 sheet default read must NOT falsely set truncated=True or pad to max_cols
+            xlsx_small, _ = office_ops._apply_xlsx_edits(
+                None,
+                {"values": [["a", "b"], ["c", "d"]]},
+                create_if_missing=True,
+                redact_fn=lambda s: s,
+            )
+            read_small = office_ops._read_xlsx_bytes(
+                xlsx_small, "small.xlsx", {}, redact_fn=lambda s: s, char_limit=4000
+            )
+            self.assertFalse(read_small["truncated"])
+            self.assertEqual(read_small["rows"], [["a", "b"], ["c", "d"]])
+
+        # 5. Cumulative docx append_table cap across multiple ops (> 10,000 total cells)
+        if office_ops.has_docx():
+            half_tbl = [["a"] * 100 for _ in range(60)]  # 6,000 cells each
+            with self.assertRaises(office_ops.OfficePayloadTooLargeError):
+                office_ops._apply_docx_edits(
+                    None,
+                    {
+                        "operations": [
+                            {"action": "append_table", "rows": half_tbl},
+                            {"action": "append_table", "rows": half_tbl},
+                        ]
+                    },
+                    create_if_missing=True,
+                )
+
+        # 6. PDF start_page > total_pages redacts rel_path
+        if office_ops.has_pypdf():
+            import pypdf
+
+            one_page_pdf = io.BytesIO()
+            w = pypdf.PdfWriter()
+            w.add_blank_page(width=200, height=200)
+            w.write(one_page_pdf)
+            secret_tok = "sk-" + "proj-" + "9876543210abcdefghijklmnop"
+            with self.assertRaises(office_ops.OfficeValidationError) as ctx_err:
+                office_ops._read_pdf_bytes(
+                    one_page_pdf.getvalue(),
+                    f"dir/{secret_tok}.pdf",
+                    {"start_page": 5},
+                    redact_fn=lambda s: s.replace(secret_tok, "[REDACTED]"),
+                    char_limit=4000,
+                )
+            self.assertNotIn(secret_tok, str(ctx_err.exception))
+            self.assertIn("[REDACTED]", str(ctx_err.exception))
 
 
 if __name__ == "__main__":

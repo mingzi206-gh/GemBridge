@@ -1637,7 +1637,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 "/v1/office/read",
                 200,
                 {
-                    "path": rel,
+                    "path": ctx.redact(rel),
                     "format": res.get("format"),
                     "bytes": res.get("bytes"),
                     "truncated": bool(res.get("truncated")),
@@ -1701,6 +1701,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
 
             res, advisories = await asyncio.to_thread(_locked_office_write)
             cp_id = res.get("checkpoint_id")
+            safe_rel = ctx.redact(rel)
             audit_event(
                 ctx,
                 ip,
@@ -1708,7 +1709,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 "/v1/office/write",
                 200,
                 {
-                    "path": rel,
+                    "path": safe_rel,
                     "format": res.get("format"),
                     "bytes": res.get("bytes"),
                     "created": bool(res.get("created")),
@@ -1718,8 +1719,8 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 _record_auto_activity,
                 caller,
                 "office_write",
-                rel_paths=[rel],
-                summary=f"office_write {rel} ({res.get('bytes', 0)}B)",
+                rel_paths=[safe_rel],
+                summary=f"office_write {safe_rel} ({res.get('bytes', 0)}B)",
                 ok=True,
                 checkpoint_id=str(cp_id or ""),
             )
