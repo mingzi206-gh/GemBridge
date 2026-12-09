@@ -2056,7 +2056,7 @@ def _check_office_optional_e2e(base: str, api_token: str, workspace_root: Path) 
     rel_x = "_verify_office_probe.xlsx"
     rel_d = "_verify_office_probe.docx"
     rel_p = "_verify_office_probe.pdf"
-    fake_sk = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+    fake_sk = "sk-" + "proj-" + "abcdefghijklmnopqrstuvwxyz123456"
     try:
         if office_ops.has_openpyxl():
             st_xc, _, _ = _req(

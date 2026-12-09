@@ -57,12 +57,20 @@ def _is_link_or_junction(path: Path) -> bool:
 MAX_OFFICE_READ_BYTES = 20 * 1024 * 1024
 MAX_OFFICE_WRITE_BYTES = 10 * 1024 * 1024
 MAX_OFFICE_ZIP_ENTRIES = 2000
-MAX_OFFICE_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+MAX_OFFICE_ZIP_READ_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
+MAX_OFFICE_ZIP_WRITE_UNCOMPRESSED_BYTES = 20 * 1024 * 1024
+MAX_OFFICE_ZIP_UNCOMPRESSED_BYTES = MAX_OFFICE_ZIP_READ_UNCOMPRESSED_BYTES
 _ZIP_STREAM_CHUNK_BYTES = 64 * 1024
 _EXCEL_MAX_ROWS = 1_048_576
 _EXCEL_MAX_COLS = 16_384
+_EXCEL_MAX_CELLS_UPDATED = 50_000
 _DOCX_MAX_TABLE_ROWS = 2000
 _DOCX_MAX_TABLE_COLS = 200
+_DOCX_MAX_TABLE_CELLS = 10_000
+_DOCX_MAX_OPS = 500
+_DOCX_MAX_REPLACE_TEXT_GROWTH_CHARS = 2 * 1024 * 1024
+_EXCEL_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_OOXML_EXTERNAL_TARGET_RE = re.compile(rb'targetmode\s*=\s*["\']\s*external\s*["\']', re.IGNORECASE)
 _A1_COORD_RE = re.compile(r"^\$?[A-Za-z]{1,3}\$?[1-9][0-9]{0,6}$")
 
 PDF_MAGIC = b"%PDF-"
@@ -351,17 +359,26 @@ def _read_bounded_office_bytes(path: Path, *, max_bytes: int, label: str) -> byt
             pass
 
 
-def _looks_like_xml_stream(first_chunk: bytes) -> bool:
-    head = first_chunk[:256]
-    for bom in (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff"):
-        if head.startswith(bom):
-            head = head[len(bom) :]
-            break
-    stripped = head.replace(b"\x00", b"").lstrip(b" \t\r\n")
+def _classify_xml_stream_chunk(chunk: bytes, *, is_first_chunk: bool) -> bool | None:
+    """Return True if first non-whitespace byte is '<', False if non-XML, or None if all whitespace so far."""
+    data = chunk
+    if is_first_chunk:
+        for bom in (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff"):
+            if data.startswith(bom):
+                data = data[len(bom) :]
+                break
+    stripped = data.replace(b"\x00", b"").lstrip(b" \t\r\n")
+    if not stripped:
+        return None
     return stripped.startswith(b"<")
 
 
-def _validate_magic_and_archive(raw: bytes, ext: str) -> None:
+def _validate_magic_and_archive(
+    raw: bytes,
+    ext: str,
+    *,
+    max_uncompressed_bytes: int = MAX_OFFICE_ZIP_READ_UNCOMPRESSED_BYTES,
+) -> None:
     if ext == ".pdf":
         if not raw.startswith(PDF_MAGIC):
             raise OfficeValidationError(
@@ -381,6 +398,7 @@ def _validate_magic_and_archive(raw: bytes, ext: str) -> None:
     except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, EOFError, ValueError) as exc:
         raise OfficeValidationError(f"Corrupted or invalid {ext} ZIP archive: {exc}") from exc
 
+    max_mib = max(1, max_uncompressed_bytes // (1024 * 1024))
     with zf_ctx as zf:
         infos = zf.infolist()
         if len(infos) > MAX_OFFICE_ZIP_ENTRIES:
@@ -391,7 +409,7 @@ def _validate_magic_and_archive(raw: bytes, ext: str) -> None:
 
         declared_total = 0
         for zinfo in infos:
-            fname_low = zinfo.filename.replace("\\", "/").lower()
+            fname_low = zinfo.filename.replace("\\", "/").lstrip("/").lower()
             if zinfo.flag_bits & 0x1:
                 raise OfficeValidationError(
                     f"Encrypted {ext} archive entries are not supported",
@@ -402,11 +420,17 @@ def _validate_magic_and_archive(raw: bytes, ext: str) -> None:
                     f"Embedded VBA macro payload (vbaProject.bin) detected inside {ext} archive and blocked for security",
                     hint="Strip macros and save as a clean macro-free .xlsx or .docx file.",
                 )
+            for forbidden_dir in ("macrosheets/", "activex/", "embeddings/"):
+                if fname_low.startswith(forbidden_dir) or f"/{forbidden_dir}" in fname_low:
+                    raise OfficeValidationError(
+                        f"Active/embedded OOXML payload ({forbidden_dir.rstrip('/')}) detected inside {ext} archive and blocked for security",
+                        hint=f"Remove embedded OLE objects, ActiveX controls, or macro sheets and save as a clean {ext} file.",
+                    )
             declared_total += max(0, int(zinfo.file_size))
-            if declared_total > MAX_OFFICE_ZIP_UNCOMPRESSED_BYTES:
+            if declared_total > max_uncompressed_bytes:
                 raise OfficePayloadTooLargeError(
                     f"Archive uncompressed size ({declared_total} bytes) exceeds "
-                    f"{MAX_OFFICE_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB limit (zip bomb blocked)",
+                    f"{max_mib} MiB limit (zip bomb blocked)",
                     hint="Reduce embedded media or split oversized workbooks/documents before reading.",
                 )
 
@@ -414,8 +438,10 @@ def _validate_magic_and_archive(raw: bytes, ext: str) -> None:
         for zinfo in infos:
             if zinfo.is_dir():
                 continue
-            fname_low = zinfo.filename.replace("\\", "/").lower()
-            is_xml: bool | None = True if fname_low.endswith((".xml", ".rels")) else None
+            fname_low = zinfo.filename.replace("\\", "/").lstrip("/").lower()
+            is_rels = fname_low.endswith(".rels")
+            is_xml: bool | None = True if (is_rels or fname_low.endswith(".xml")) else None
+            first_chunk = True
             tail = b""
             try:
                 with zf.open(zinfo, "r") as entry_fp:
@@ -424,14 +450,15 @@ def _validate_magic_and_archive(raw: bytes, ext: str) -> None:
                         if not chunk:
                             break
                         actual_total += len(chunk)
-                        if actual_total > MAX_OFFICE_ZIP_UNCOMPRESSED_BYTES:
+                        if actual_total > max_uncompressed_bytes:
                             raise OfficePayloadTooLargeError(
                                 f"Archive decompressed stream exceeds "
-                                f"{MAX_OFFICE_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB limit (zip bomb blocked)",
+                                f"{max_mib} MiB limit (zip bomb blocked)",
                                 hint="Archive decompression ratio exceeded safety guardrails.",
                             )
                         if is_xml is None:
-                            is_xml = _looks_like_xml_stream(chunk)
+                            is_xml = _classify_xml_stream_chunk(chunk, is_first_chunk=first_chunk)
+                        first_chunk = False
                         if is_xml:
                             norm_chunk = chunk.replace(b"\x00", b"").lower()
                             probe = tail + norm_chunk
@@ -444,11 +471,36 @@ def _validate_magic_and_archive(raw: bytes, ext: str) -> None:
                                     f"Embedded VBA macro relationship/content-type detected inside {ext} archive and blocked for security",
                                     hint="Strip macros and save as a clean macro-free .xlsx or .docx file.",
                                 )
-                            tail = probe[-64:]
+                            if is_rels and _OOXML_EXTERNAL_TARGET_RE.search(probe):
+                                raise OfficeValidationError(
+                                    f"External OOXML relationship target (TargetMode='External') detected inside {ext} archive and blocked for security",
+                                    hint="Remove external links or remote templates from the document.",
+                                )
+                            tail = probe[-96:]
             except OfficeError:
                 raise
             except Exception as exc:
                 raise OfficeValidationError(f"Malformed compressed member in {ext} archive: {exc}") from exc
+
+
+def _parse_bool(raw_val: Any, default: bool, field_name: str) -> bool:
+    if raw_val is None:
+        return default
+    if isinstance(raw_val, bool):
+        return raw_val
+    if isinstance(raw_val, str):
+        low = raw_val.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    raise OfficeValidationError(f"'{field_name}' must be a boolean")
+
+
+def _require_int(raw_val: Any, minimum: int, maximum: int, field_name: str) -> int:
+    if raw_val is None:
+        raise OfficeValidationError(f"'{field_name}' is required and must be an integer >= {minimum}")
+    return _clamp_int(raw_val, minimum, minimum, maximum, field_name)
 
 
 def _clamp_int(raw_val: Any, default: int, minimum: int, maximum: int, field_name: str) -> int:
@@ -472,16 +524,16 @@ def _normalize_cell_value(
 ) -> tuple[Any, int, bool]:
     """Return `(json_safe_redacted_value, char_cost, was_truncated)`."""
     if val is None:
-        return None, 0, False
+        return None, 2, False
     if isinstance(val, bool):
         return val, (4 if val else 5), False
     if isinstance(val, int):
         s = str(val)
-        return val, len(s), False
+        return val, max(2, len(s)), False
     if isinstance(val, float):
         if math.isnan(val) or math.isinf(val):
-            return None, 0, False
-        return val, len(str(val)), False
+            return None, 2, False
+        return val, max(2, len(str(val))), False
     if isinstance(val, (datetime.datetime, datetime.date, datetime.time)):
         raw_s = val.isoformat()
     elif isinstance(val, str):
@@ -492,8 +544,8 @@ def _normalize_cell_value(
     safe_s = redact_fn(raw_s)
     if len(safe_s) > remaining_chars:
         clipped = safe_s[: max(0, remaining_chars)]
-        return clipped, len(clipped), True
-    return safe_s, len(safe_s), False
+        return clipped, max(2, len(clipped)), True
+    return safe_s, max(2, len(safe_s)), False
 
 
 def _parse_a1_coord(coord_raw: Any, field_name: str = "cell coordinate") -> tuple[int, int]:
@@ -670,8 +722,8 @@ def _read_docx_bytes(
     char_limit: int,
 ) -> dict[str, Any]:
     docx = _require_docx()
-    include_paragraphs = bool(params.get("include_paragraphs", True))
-    include_tables = bool(params.get("include_tables", True))
+    include_paragraphs = _parse_bool(params.get("include_paragraphs"), True, "include_paragraphs")
+    include_tables = _parse_bool(params.get("include_tables"), True, "include_tables")
     start_paragraph = _clamp_int(params.get("start_paragraph"), 0, 0, 1_000_000, "start_paragraph")
     max_paragraphs = _clamp_int(params.get("max_paragraphs"), 200, 1, 2000, "max_paragraphs")
 
@@ -801,7 +853,7 @@ def _read_pdf_bytes(
         return {
             "ok": True,
             "format": "pdf",
-            "path": rel_path,
+            "path": redact_fn(rel_path),
             "bytes": len(raw),
             "total_pages": 0,
             "start_page": 1,
@@ -891,7 +943,14 @@ def read_office_document(
 
 
 def _validate_write_scalar(val: Any) -> Any:
-    if val is None or isinstance(val, (bool, int, str, datetime.datetime, datetime.date, datetime.time)):
+    if isinstance(val, str):
+        if val and val[0] in _EXCEL_FORMULA_PREFIXES:
+            raise OfficeValidationError(
+                "Excel formula/DDE-like string values starting with '=', '+', '-', '@', '\\t', or '\\r' are blocked for security",
+                hint="Pass numeric literals as numbers (e.g. -42) or prefix text with a safe label.",
+            )
+        return val
+    if val is None or isinstance(val, (bool, int, datetime.datetime, datetime.date, datetime.time)):
         return val
     if isinstance(val, float):
         if math.isnan(val) or math.isinf(val):
@@ -915,7 +974,7 @@ def _apply_xlsx_edits(
     values_mat = params.get("values")
     append_rows = params.get("append_rows")
     req_sheet = str(params.get("sheet") or "").strip()
-    create_sheet = bool(params.get("create_sheet", False))
+    create_sheet = _parse_bool(params.get("create_sheet"), False, "create_sheet")
 
     has_edits = (
         (isinstance(cells_map, dict) and len(cells_map) > 0)
@@ -937,7 +996,7 @@ def _apply_xlsx_edits(
 
     if raw is not None:
         try:
-            wb = openpyxl.load_workbook(io.BytesIO(raw))
+            wb = openpyxl.load_workbook(io.BytesIO(raw), keep_links=False)
         except Exception as exc:
             raise OfficeValidationError(f"Failed to load existing .xlsx workbook: {exc}") from exc
     else:
@@ -967,11 +1026,25 @@ def _apply_xlsx_edits(
         cells_updated = 0
         rows_appended = 0
 
+        def _charge_xlsx_cells(count: int) -> None:
+            nonlocal cells_updated
+            cells_updated += count
+            if cells_updated > _EXCEL_MAX_CELLS_UPDATED:
+                raise OfficePayloadTooLargeError(
+                    f"Excel write exceeds {_EXCEL_MAX_CELLS_UPDATED} cell update limit",
+                    hint=f"Split large workbook writes into batches of at most {_EXCEL_MAX_CELLS_UPDATED} cells.",
+                )
+
         if isinstance(cells_map, dict):
+            if len(cells_map) > _EXCEL_MAX_CELLS_UPDATED:
+                raise OfficePayloadTooLargeError(
+                    f"'cells' contains {len(cells_map)} entries (max {_EXCEL_MAX_CELLS_UPDATED})",
+                    hint=f"Split large workbook writes into batches of at most {_EXCEL_MAX_CELLS_UPDATED} cells.",
+                )
             for coord_raw, val in cells_map.items():
                 row_i, col_i = _parse_a1_coord(coord_raw, "cell coordinate")
                 ws.cell(row=row_i, column=col_i, value=_validate_write_scalar(val))
-                cells_updated += 1
+                _charge_xlsx_cells(1)
 
         if isinstance(values_mat, list) and values_mat:
             raw_range = params.get("cell_range") if params.get("cell_range") is not None else params.get("range")
@@ -997,13 +1070,25 @@ def _apply_xlsx_edits(
                 raise OfficeValidationError(
                     f"'values' matrix starting at ({start_row}, {start_col}) exceeds Excel worksheet limits"
                 )
+            planned_val_cells = sum(len(r) for r in values_mat)
+            if cells_updated + planned_val_cells > _EXCEL_MAX_CELLS_UPDATED:
+                raise OfficePayloadTooLargeError(
+                    f"Excel write exceeds {_EXCEL_MAX_CELLS_UPDATED} cell update limit",
+                    hint=f"Split large workbook writes into batches of at most {_EXCEL_MAX_CELLS_UPDATED} cells.",
+                )
 
             for r_off, row_vals in enumerate(values_mat):
                 for c_off, val in enumerate(row_vals):
                     ws.cell(row=start_row + r_off, column=start_col + c_off, value=_validate_write_scalar(val))
-                    cells_updated += 1
+                    _charge_xlsx_cells(1)
 
         if isinstance(append_rows, list) and append_rows:
+            planned_app_cells = sum(len(r) for r in append_rows)
+            if cells_updated + planned_app_cells > _EXCEL_MAX_CELLS_UPDATED:
+                raise OfficePayloadTooLargeError(
+                    f"Excel write exceeds {_EXCEL_MAX_CELLS_UPDATED} cell update limit",
+                    hint=f"Split large workbook writes into batches of at most {_EXCEL_MAX_CELLS_UPDATED} cells.",
+                )
             for row_vals in append_rows:
                 if len(row_vals) > _EXCEL_MAX_COLS:
                     raise OfficeValidationError(f"Appended row exceeds Excel column limit ({_EXCEL_MAX_COLS})")
@@ -1013,7 +1098,7 @@ def _apply_xlsx_edits(
                 except ValueError as exc:
                     raise OfficeValidationError(f"Failed appending row to worksheet: {exc}") from exc
                 rows_appended += 1
-                cells_updated += len(clean_row)
+                _charge_xlsx_cells(len(clean_row))
 
         out_buf = io.BytesIO()
         wb.save(out_buf)
@@ -1071,6 +1156,12 @@ def _apply_docx_edits(raw: bytes | None, params: dict[str, Any], *, create_if_mi
         for tbl_rows in tables_raw:
             ops.append({"action": "append_table", "rows": tbl_rows})
 
+    if len(ops) > _DOCX_MAX_OPS:
+        raise OfficePayloadTooLargeError(
+            f"Word edit request contains {len(ops)} operations (max {_DOCX_MAX_OPS})",
+            hint=f"Split large Word edits into batches of at most {_DOCX_MAX_OPS} operations.",
+        )
+
     if raw is not None and not ops:
         raise OfficeValidationError(
             "No Word edits specified; provide 'operations', 'paragraphs', or 'tables'"
@@ -1086,6 +1177,7 @@ def _apply_docx_edits(raw: bytes | None, params: dict[str, Any], *, create_if_mi
 
     applied = 0
     replacements_total = 0
+    replace_growth_chars = 0
 
     for op in ops:
         act = str(op.get("action") or "").strip().lower()
@@ -1097,7 +1189,7 @@ def _apply_docx_edits(raw: bytes | None, params: dict[str, Any], *, create_if_mi
             applied += 1
 
         elif act == "replace_paragraph":
-            idx = _clamp_int(op.get("index"), -1, 0, 1_000_000, "index")
+            idx = _require_int(op.get("index"), 0, 1_000_000, "index")
             if "text" not in op or not isinstance(op.get("text"), str):
                 raise OfficeValidationError("replace_paragraph requires string 'text'")
             paras = doc.paragraphs
@@ -1110,7 +1202,7 @@ def _apply_docx_edits(raw: bytes | None, params: dict[str, Any], *, create_if_mi
             applied += 1
 
         elif act == "insert_paragraph":
-            idx = _clamp_int(op.get("index"), -1, 0, 1_000_000, "index")
+            idx = _require_int(op.get("index"), 0, 1_000_000, "index")
             if "text" not in op or not isinstance(op.get("text"), str):
                 raise OfficeValidationError("insert_paragraph requires string 'text'")
             paras = doc.paragraphs
@@ -1126,7 +1218,7 @@ def _apply_docx_edits(raw: bytes | None, params: dict[str, Any], *, create_if_mi
             applied += 1
 
         elif act == "delete_paragraph":
-            idx = _clamp_int(op.get("index"), -1, 0, 1_000_000, "index")
+            idx = _require_int(op.get("index"), 0, 1_000_000, "index")
             paras = doc.paragraphs
             if idx >= len(paras):
                 raise OfficeValidationError(
@@ -1147,6 +1239,7 @@ def _apply_docx_edits(raw: bytes | None, params: dict[str, Any], *, create_if_mi
                 raise OfficeValidationError("replace_text requires string 'new'")
             max_rep = _clamp_int(op.get("max_replacements"), 0, 0, 100_000, "max_replacements")
             rep_left = max_rep if max_rep > 0 else None
+            delta_per_rep = max(0, len(new_s) - len(old_s))
 
             target_paras: list[Any] = list(doc.paragraphs)
             seen_tc: set[int] = set()
@@ -1165,21 +1258,29 @@ def _apply_docx_edits(raw: bytes | None, params: dict[str, Any], *, create_if_mi
                     continue
                 if rep_left is None:
                     cnt = txt.count(old_s)
-                    p.text = txt.replace(old_s, new_s)
-                    replacements_total += cnt
                 else:
                     if rep_left <= 0:
                         break
                     cnt = min(rep_left, txt.count(old_s))
+                if delta_per_rep > 0:
+                    replace_growth_chars += cnt * delta_per_rep
+                    if replace_growth_chars > _DOCX_MAX_REPLACE_TEXT_GROWTH_CHARS:
+                        raise OfficePayloadTooLargeError(
+                            f"replace_text growth exceeds {_DOCX_MAX_REPLACE_TEXT_GROWTH_CHARS} character limit",
+                            hint="Narrow the replacement scope or pass a smaller 'max_replacements' cap.",
+                        )
+                if rep_left is None:
+                    p.text = txt.replace(old_s, new_s)
+                else:
                     p.text = txt.replace(old_s, new_s, cnt)
-                    replacements_total += cnt
                     rep_left -= cnt
+                replacements_total += cnt
             applied += 1
 
         elif act == "set_table_cell":
-            t_idx = _clamp_int(op.get("table_index"), -1, 0, 100_000, "table_index")
-            r_idx = _clamp_int(op.get("row"), -1, 0, 100_000, "row")
-            c_idx = _clamp_int(op.get("col"), -1, 0, 100_000, "col")
+            t_idx = _require_int(op.get("table_index"), 0, 100_000, "table_index")
+            r_idx = _require_int(op.get("row"), 0, 100_000, "row")
+            c_idx = _require_int(op.get("col"), 0, 100_000, "col")
             if "text" not in op or not isinstance(op.get("text"), str):
                 raise OfficeValidationError("set_table_cell requires string 'text'")
             if t_idx >= len(doc.tables):
@@ -1207,8 +1308,21 @@ def _apply_docx_edits(raw: bytes | None, params: dict[str, Any], *, create_if_mi
                 or any(not isinstance(r, list) or not r for r in rows)
             ):
                 raise OfficeValidationError("append_table requires non-empty 2D 'rows' array")
+            n_rows = len(rows)
             n_cols = max(len(r) for r in rows)
-            tbl = doc.add_table(rows=len(rows), cols=n_cols)
+            if n_rows > _DOCX_MAX_TABLE_ROWS:
+                raise OfficePayloadTooLargeError(
+                    f"append_table row count ({n_rows}) exceeds limit ({_DOCX_MAX_TABLE_ROWS})"
+                )
+            if n_cols > _DOCX_MAX_TABLE_COLS:
+                raise OfficePayloadTooLargeError(
+                    f"append_table column count ({n_cols}) exceeds limit ({_DOCX_MAX_TABLE_COLS})"
+                )
+            if n_rows * n_cols > _DOCX_MAX_TABLE_CELLS:
+                raise OfficePayloadTooLargeError(
+                    f"append_table total cells ({n_rows * n_cols}) exceeds limit ({_DOCX_MAX_TABLE_CELLS})"
+                )
+            tbl = doc.add_table(rows=n_rows, cols=n_cols)
             for r_i, r_vals in enumerate(rows):
                 for c_i, val in enumerate(r_vals):
                     tbl.rows[r_i].cells[c_i].text = "" if val is None else str(val)
@@ -1250,7 +1364,7 @@ def write_office_document(
     ext = validate_office_extension(resolved.suffix, for_write=True)
     ensure_format_dependency(ext)
 
-    create_if_missing = bool(params.get("create_if_missing", False))
+    create_if_missing = _parse_bool(params.get("create_if_missing"), False, "create_if_missing")
     if _is_link_or_junction(resolved):
         raise PermissionError(f"Refusing symlink or junction path: {rel_path}")
 
@@ -1262,7 +1376,7 @@ def write_office_document(
         if resolved.is_dir():
             raise OfficeValidationError("Cannot overwrite a directory")
         raw = _read_bounded_office_bytes(resolved, max_bytes=MAX_OFFICE_WRITE_BYTES, label=rel_path)
-        _validate_magic_and_archive(raw, ext)
+        _validate_magic_and_archive(raw, ext, max_uncompressed_bytes=MAX_OFFICE_ZIP_WRITE_UNCOMPRESSED_BYTES)
         if os.name != "nt":
             try:
                 orig_mode = stat.S_IMODE(os.lstat(resolved).st_mode)
@@ -1289,7 +1403,9 @@ def write_office_document(
     resolved.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = resolved.with_name(f".{resolved.name}.office.{secrets.token_hex(6)}.tmp")
     try:
-        with open(tmp_path, "wb") as fh:
+        tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        tmp_fd = os.open(str(tmp_path), tmp_flags, 0o600)
+        with os.fdopen(tmp_fd, "wb") as fh:
             fh.write(out_bytes)
             fh.flush()
             try:

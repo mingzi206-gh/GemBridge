@@ -520,8 +520,8 @@ class TestOfficeOptionalSupport(unittest.TestCase):
                 root = Path(td)
                 ws = root / "ws"
                 tok = "tok_" + secrets.token_hex(24)
-                fake_sk = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
-                sheet_sk = "sk-proj-abcdefghijklmnopqrstuvw"  # 31 chars (fits Excel sheet title limit)
+                fake_sk = "sk-" + "proj-" + "abcdefghijklmnopqrstuvwxyz123456"
+                sheet_sk = "sk-" + "proj-" + "0123456789abcdefghijklm"  # 31 chars (fits Excel sheet title limit)
                 app = _make_app(root / "home", ws, tok)
                 auth = {"Authorization": f"Bearer {tok}"}
 
@@ -778,6 +778,121 @@ class TestOfficeOptionalSupport(unittest.TestCase):
                         self.assertIn('pip install "gembridge[office]"', pd_err.get("hint", ""))
 
         asyncio.run(_run())
+
+    def test_05_v096_audit_hardening_and_bounds(self) -> None:
+        # 1. ZIP uncompressed limits lowered to 32 MiB read / 20 MiB write
+        self.assertEqual(office_ops.MAX_OFFICE_ZIP_READ_UNCOMPRESSED_BYTES, 32 * 1024 * 1024)
+        self.assertEqual(office_ops.MAX_OFFICE_ZIP_WRITE_UNCOMPRESSED_BYTES, 20 * 1024 * 1024)
+
+        # 2. _parse_bool rejects truthy string trap ("false" -> False)
+        self.assertFalse(office_ops._parse_bool("false", True, "include_paragraphs"))
+        self.assertFalse(office_ops._parse_bool("0", True, "include_tables"))
+        self.assertTrue(office_ops._parse_bool("true", False, "create_sheet"))
+        with self.assertRaises(office_ops.OfficeValidationError):
+            office_ops._parse_bool("notabool", False, "create_sheet")
+
+        # 3. _normalize_cell_value charges >= 2 chars for None / NaN / empty strings
+        _, cost_none, _ = office_ops._normalize_cell_value(None, lambda s: s, 100)
+        _, cost_nan, _ = office_ops._normalize_cell_value(float("nan"), lambda s: s, 100)
+        _, cost_empty, _ = office_ops._normalize_cell_value("", lambda s: s, 100)
+        self.assertGreaterEqual(cost_none, 2)
+        self.assertGreaterEqual(cost_nan, 2)
+        self.assertGreaterEqual(cost_empty, 2)
+
+        # 4. _validate_write_scalar blocks Excel formula/DDE injection strings, allows numeric negatives
+        for bad in ("=CMD|' /C calc'!A0", "+1+1", "-1+1", "@SUM(A1)", "\t=1", "\r=1"):
+            with self.subTest(formula_payload=bad):
+                with self.assertRaises(office_ops.OfficeValidationError):
+                    office_ops._validate_write_scalar(bad)
+        self.assertEqual(office_ops._validate_write_scalar(-42), -42)
+        self.assertEqual(office_ops._validate_write_scalar(-3.14), -3.14)
+
+        # 5. Archive guards: >256 leading spaces XML DTD, TargetMode="External", macrosheets/activeX/embeddings
+        def _zip_bytes(entries: dict[str, bytes]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for k, v in entries.items():
+                    zf.writestr(k, v)
+            return buf.getvalue()
+
+        padded_xml = (b" " * 320) + b'<!DOCTYPE foo [<!ENTITY xxe "boom">]><root/>'
+        with self.assertRaises(office_ops.OfficeValidationError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"word/custom.dat": padded_xml}), ".docx")
+
+        ext_rels = b'<Relationships><Relationship Id="rId1" Target="https://evil.example/t.dotm" TargetMode="External"/></Relationships>'
+        with self.assertRaises(office_ops.OfficeValidationError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"word/_rels/settings.xml.rels": ext_rels}), ".docx")
+
+        for active_path in ("xl/macrosheets/sheet1.xml", "word/activeX/activeX1.bin", "word/embeddings/oleObject1.bin"):
+            with self.subTest(active_path=active_path):
+                with self.assertRaises(office_ops.OfficeValidationError):
+                    office_ops._validate_magic_and_archive(_zip_bytes({active_path: b"payload"}), ".docx")
+
+        # 6. Required index rejection + DoS bounds + 0-page PDF rel_path redaction (when [office] installed)
+        if office_ops.has_docx():
+            base_docx, _ = office_ops._apply_docx_edits(
+                None,
+                {"paragraphs": ["First", "Last"], "tables": [[["A", "B"], ["C", "D"]]]},
+                create_if_missing=True,
+            )
+            for bad_op in (
+                {"action": "replace_paragraph", "text": "oops"},
+                {"action": "insert_paragraph", "text": "oops"},
+                {"action": "delete_paragraph"},
+                {"action": "set_table_cell", "row": 0, "col": 0, "text": "x"},
+                {"action": "set_table_cell", "table_index": 0, "col": 0, "text": "x"},
+                {"action": "set_table_cell", "table_index": 0, "row": 0, "text": "x"},
+            ):
+                with self.subTest(missing_index_op=bad_op):
+                    with self.assertRaises(office_ops.OfficeValidationError):
+                        office_ops._apply_docx_edits(base_docx, {"operations": [bad_op]}, create_if_missing=False)
+
+            # append_table total cell cap (> 10_000)
+            huge_rows = [["x"] * 100 for _ in range(101)]
+            with self.assertRaises(office_ops.OfficePayloadTooLargeError):
+                office_ops._apply_docx_edits(
+                    base_docx,
+                    {"operations": [{"action": "append_table", "rows": huge_rows}]},
+                    create_if_missing=False,
+                )
+
+            # replace_text growth cap
+            big_seed, _ = office_ops._apply_docx_edits(
+                None, {"paragraphs": ["a" * 5000]}, create_if_missing=True
+            )
+            with self.assertRaises(office_ops.OfficePayloadTooLargeError):
+                office_ops._apply_docx_edits(
+                    big_seed,
+                    {"operations": [{"action": "replace_text", "old": "a", "new": "b" * 1000}]},
+                    create_if_missing=False,
+                )
+
+        if office_ops.has_openpyxl():
+            too_many_rows = [[1] * 200 for _ in range(251)]  # 50,200 cells > 50,000
+            with self.assertRaises(office_ops.OfficePayloadTooLargeError):
+                office_ops._apply_xlsx_edits(
+                    None,
+                    {"values": too_many_rows},
+                    create_if_missing=True,
+                    redact_fn=lambda s: s,
+                )
+
+        if office_ops.has_pypdf():
+            import pypdf
+
+            empty_pdf = io.BytesIO()
+            pypdf.PdfWriter().write(empty_pdf)
+            secret_tok = "sk-" + "proj-" + "0123456789abcdefghijklmnop"
+            res = office_ops._read_pdf_bytes(
+                empty_pdf.getvalue(),
+                f"dir/{secret_tok}.pdf",
+                {},
+                redact_fn=lambda s: s.replace(secret_tok, "[REDACTED]"),
+                char_limit=4000,
+            )
+            self.assertEqual(res["total_pages"], 0)
+            self.assertNotIn(secret_tok, res["path"])
+            self.assertIn("[REDACTED]", res["path"])
 
 
 if __name__ == "__main__":
