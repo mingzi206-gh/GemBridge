@@ -66,7 +66,7 @@ try {
   const savedLang = localStorage.getItem("gembridge-lang");
   if (savedLang === "en" || savedLang === "zh") currentLang = savedLang;
   const savedView = localStorage.getItem("gembridge-view");
-  if (["overview", "workspace", "hub", "memory", "runtime", "activity"].includes(savedView)) currentView = savedView;
+  if (["overview", "workspace", "hub", "nodes", "memory", "runtime", "activity"].includes(savedView)) currentView = savedView;
   const savedMemTab = localStorage.getItem("gembridge-mem-tab");
   if (savedMemTab === "memory" || savedMemTab === "board") memorySubTab = savedMemTab;
 } catch (e) {}
@@ -294,19 +294,32 @@ function applyStaticLabels() {
   // Overview
   setText("ov-title", L.ovTitle);
   setText("nodes-title", L.nodesTitle);
+  setText("btn-probe-all-nodes", nodesProbingAll ? L.nodesProbingBtn : L.nodesProbeAllBtn);
   setText("btn-refresh-nodes", L.refreshNow);
   setText("nodes-wildcard-warn-text", L.nodesWildcardWarn);
   setText("edge-ks-title", L.edgeKsTitle);
-  setText("edge-ks-desc", L.edgeKsDesc);
   setText("btn-edge-ks-revoke", L.edgeKsRevoke);
-  setText("nodes-pair-title", L.nodesPairTitle);
+  setText("node-pairing-hint", L.nodesPairHint);
   setText("btn-node-pair", L.nodesPairBtn);
+  setText("btn-copy-node-cmd", L.nodesCopyCmdBtn);
+  setText("btn-copy-node-code", L.nodesCopyCodeBtn);
+  setText("node-guide-summary", L.nodesGuideSummary);
+  setText("node-guide-tab-reverse", L.nodesGuideTabReverse);
+  setText("btn-copy-node-guide", L.nodesCopyGuideBtn);
   setText("nodes-list-title", L.nodesListTitle);
   setText("nodes-grants-title", L.nodesGrantsTitle);
+  setText("nodes-grants-sub", L.nodesGrantsSub);
+  setText("nodes-quiet-note", L.nodesQuietNote);
+  const ngSteps = document.getElementById("node-guide-steps");
+  if (ngSteps && Array.isArray(L.nodesGuideSteps)) {
+    ngSteps.innerHTML = L.nodesGuideSteps.map(s => "<li>" + esc(s) + "</li>").join("");
+  }
   const npId = document.getElementById("node-pair-id");
   if (npId) npId.placeholder = L.nodesPairIdPh;
   const npAl = document.getElementById("node-pair-alias");
   if (npAl) npAl.placeholder = L.nodesPairAliasPh;
+  renderNodePairState();
+  renderNodeGuideSnippet();
   if (latestNodesData) renderNodesView(latestNodesData);
   setText("ov-sub", L.ovSub);
   setText("btn-refresh-ov", L.refreshNow);
@@ -3360,40 +3373,137 @@ document.addEventListener("click", async (ev) => {
       showToast(L.toastHandoffCopied);
       return;
     }
+    const ngTabBtn = ev.target.closest("[data-node-guide-tab]");
+    if (ngTabBtn) {
+      nodeGuideTab = ngTabBtn.dataset.nodeGuideTab || "easytier";
+      document.querySelectorAll("[data-node-guide-tab]").forEach(b => {
+        b.setAttribute("aria-pressed", String(b.dataset.nodeGuideTab === nodeGuideTab));
+      });
+      renderNodeGuideSnippet();
+      return;
+    }
     if (act === "refresh-nodes") {
       await loadNodesView();
+      return;
+    }
+    if (act === "probe-all-nodes") {
+      const activeNodes = ((latestNodesData && latestNodesData.nodes) || []).filter(n => !n.revoked_at && n.status !== "revoked");
+      if (!activeNodes.length || nodesProbingAll) return;
+      nodesProbingAll = true;
+      setText("btn-probe-all-nodes", L.nodesProbingBtn);
+      const pAllBtn = document.getElementById("btn-probe-all-nodes");
+      if (pAllBtn) pAllBtn.disabled = true;
+      try {
+        const results = await Promise.allSettled(
+          activeNodes.map(n => apiPost("/_local/api/nodes/" + encodeURIComponent(n.node_id) + "/probe", {}))
+        );
+        let okCnt = 0, failCnt = 0;
+        results.forEach(r => {
+          if (r.status === "fulfilled" && r.value && r.value.ok) okCnt += 1;
+          else failCnt += 1;
+        });
+        showToast(L.toastNodeProbeBatch(okCnt, failCnt));
+      } finally {
+        nodesProbingAll = false;
+        setText("btn-probe-all-nodes", L.nodesProbeAllBtn);
+        await loadNodesView();
+      }
       return;
     }
     if (act === "node-pair") {
       const nidEl = document.getElementById("node-pair-id");
       const alEl = document.getElementById("node-pair-alias");
-      const nid = (nidEl && nidEl.value || "").trim();
+      const nid = (nidEl && nidEl.value || "").trim().toLowerCase();
       const alias = (alEl && alEl.value || "").trim();
-      if (!nid) { showToast(L.toastNodeIdRequired); return; }
-      const res = await apiPost("/_local/api/nodes/pair", { node_id: nid, alias });
-      const outEl = document.getElementById("node-pair-out");
-      if (outEl) {
-        const pubUrl = (latestNodesData && latestNodesData.public_url) || window.location.origin;
-        outEl.textContent = "Code (" + (res.ttl_sec || 120) + "s): " + res.code + "  |  gembridge node join " + pubUrl + " --code " + res.code;
-        outEl.hidden = false;
+      if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(nid) || nid === "local" || nid === "all") {
+        showToast(L.toastNodeIdRequired);
+        if (nidEl) nidEl.focus();
+        return;
       }
+      const res = await apiPost("/_local/api/nodes/pair", { node_id: nid, alias });
+      const ttl = Number(res.ttl_sec) || 120;
+      activeNodePair = {
+        code: String(res.code || ""),
+        node_id: String(res.node_id || nid),
+        alias: String(res.alias || alias || ""),
+        expiresAtMs: Date.now() + ttl * 1000
+      };
+      startNodePairTimer();
+      renderNodePairState();
+      renderNodeGuideSnippet();
       showToast(L.toastNodePairGen);
+      return;
+    }
+    if (act === "copy-node-cmd") {
+      if (!activeNodePair || !activeNodePair.code) return;
+      try {
+        await copyText(buildNodeJoinCommand(activeNodePair.code, nodeGuideTab));
+        showToast(L.toastNodeCmdCopied);
+      } catch (e) {
+        showToast(L.toastCopyErr || L.toastErr(e.message));
+      }
+      return;
+    }
+    if (act === "copy-node-code") {
+      if (!activeNodePair || !activeNodePair.code) return;
+      try {
+        await copyText(activeNodePair.code);
+        showToast(L.toastNodeCodeCopied);
+      } catch (e) {
+        showToast(L.toastCopyErr || L.toastErr(e.message));
+      }
+      return;
+    }
+    if (act === "copy-node-guide") {
+      const pre = document.getElementById("node-guide-snippet");
+      try {
+        await copyText(pre ? pre.textContent : "");
+        showToast(L.toastNodeCmdCopied);
+      } catch (e) {
+        showToast(L.toastCopyErr || L.toastErr(e.message));
+      }
       return;
     }
     if (act === "node-revoke") {
       const nid = actEl.dataset.nodeId || "";
+      const label = actEl.dataset.nodeLabel || nid;
       if (!nid) return;
-      await apiPost("/_local/api/nodes/" + encodeURIComponent(nid) + "/revoke", {});
-      showToast(L.toastNodeRevoked(nid));
-      await loadNodesView();
+      openConfirm(
+        L.nodesRevokeConfirmTitle(label),
+        L.nodesRevokeConfirmDesc,
+        L.nodesRevokeBtn,
+        async () => {
+          await apiPost("/_local/api/nodes/" + encodeURIComponent(nid) + "/revoke", {});
+          showToast(L.toastNodeRevoked(nid));
+          await loadNodesView();
+        }
+      );
       return;
     }
     if (act === "node-probe") {
       const nid = actEl.dataset.nodeId || "";
       if (!nid) return;
-      const res = await apiPost("/_local/api/nodes/" + encodeURIComponent(nid) + "/probe", {});
-      showToast(res.ok ? L.toastNodeProbeOk(res.rtt_ms || 0) : L.toastNodeProbeFail(res.error || ""));
-      await loadNodesView();
+      actEl.disabled = true;
+      try {
+        const res = await apiPost("/_local/api/nodes/" + encodeURIComponent(nid) + "/probe", {});
+        showToast(res.ok ? L.toastNodeProbeOk(res.rtt_ms || 0) : L.toastNodeProbeFail(res.error || ""));
+      } finally {
+        actEl.disabled = false;
+        await loadNodesView();
+      }
+      return;
+    }
+    if (act === "acl-toggle-gw") {
+      const row = actEl.closest("[data-grant-acl-row]");
+      const fid = row ? (row.dataset.familyId || "") : "";
+      const next = actEl.getAttribute("aria-checked") !== "true";
+      actEl.setAttribute("aria-checked", String(next));
+      if (fid && row) {
+        const nodesIn = row.querySelector("input[data-acl-nodes]");
+        dirtyGrantAcls.set(fid, { nodesRaw: nodesIn ? nodesIn.value : "local", globalWrite: next });
+        const saveBtn = row.querySelector('[data-action="grant-acl-save"]');
+        if (saveBtn) saveBtn.classList.add("btn-primary");
+      }
       return;
     }
     if (act === "grant-acl-save") {
@@ -3401,13 +3511,14 @@ document.addEventListener("click", async (ev) => {
       const row = actEl.closest("[data-grant-acl-row]");
       if (!fid || !row) return;
       const nodesIn = row.querySelector("input[data-acl-nodes]");
-      const gwIn = row.querySelector("input[data-acl-gw]");
+      const gwBtn = row.querySelector("[data-acl-gw]");
       const allowedNodes = (nodesIn ? nodesIn.value : "local").split(/[,;\s]+/).map(s => s.trim()).filter(Boolean);
-      const globalWrite = !!(gwIn && gwIn.checked);
+      const globalWrite = !!(gwBtn && gwBtn.getAttribute("aria-checked") === "true");
       await apiPost("/_local/api/oauth/grants/" + encodeURIComponent(fid) + "/acl", {
         allowed_nodes: allowedNodes,
         global_write: globalWrite
       });
+      dirtyGrantAcls.delete(fid);
       showToast(L.toastGrantAclSaved);
       await loadNodesView();
       return;
@@ -3420,9 +3531,16 @@ document.addEventListener("click", async (ev) => {
       return;
     }
     if (act === "edge-kill-revoke") {
-      await apiPost("/_local/api/edge/kill-switch", { action: "revoke" });
-      showToast(L.toastEdgeRevoked);
-      await loadNodesView();
+      openConfirm(
+        L.edgeRevokeConfirmTitle,
+        L.edgeRevokeConfirmDesc,
+        L.edgeKsRevoke,
+        async () => {
+          await apiPost("/_local/api/edge/kill-switch", { action: "revoke" });
+          showToast(L.toastEdgeRevoked);
+          await loadNodesView();
+        }
+      );
       return;
     }
   } catch (e) {
@@ -3593,6 +3711,130 @@ if (visionProvSelect) {
 }
 
 let latestNodesData = null;
+let activeNodePair = null;
+let nodePairTimer = null;
+let nodeGuideTab = "easytier";
+let nodesProbingAll = false;
+const dirtyGrantAcls = new Map();
+
+function shQuote(val) {
+  const s = String(val ?? "");
+  if (/^[a-zA-Z0-9._:/-]+$/.test(s)) return s;
+  return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
+function buildNodeJoinCommand(code, mode) {
+  const pubUrl = (latestNodesData && latestNodesData.public_url) || window.location.origin;
+  const c = code || "<JOIN_CODE>";
+  const meshFlag = mode === "reverse_sse" ? "off" : (mode || "easytier");
+  return "gembridge node join " + shQuote(pubUrl) + " --code " + shQuote(c) + " --mesh " + shQuote(meshFlag);
+}
+
+function renderNodeGuideSnippet() {
+  const pre = document.getElementById("node-guide-snippet");
+  if (!pre) return;
+  const code = activeNodePair ? activeNodePair.code : "<JOIN_CODE>";
+  const meshFlag = nodeGuideTab === "reverse_sse" ? "off" : nodeGuideTab;
+  const joinCmd = buildNodeJoinCommand(code, nodeGuideTab);
+  const upCmd = "gembridge node up --mesh " + shQuote(meshFlag);
+  pre.textContent = joinCmd + "\n" + upCmd;
+}
+
+function clearNodePairState() {
+  if (nodePairTimer) {
+    clearInterval(nodePairTimer);
+    nodePairTimer = null;
+  }
+  activeNodePair = null;
+  renderNodePairState();
+  renderNodeGuideSnippet();
+}
+
+function startNodePairTimer() {
+  if (nodePairTimer) {
+    clearInterval(nodePairTimer);
+    nodePairTimer = null;
+  }
+  nodePairTimer = setInterval(() => {
+    if (!activeNodePair) {
+      clearNodePairState();
+      return;
+    }
+    const remSec = Math.max(0, Math.ceil((activeNodePair.expiresAtMs - Date.now()) / 1000));
+    if (remSec <= 0) {
+      clearNodePairState();
+      return;
+    }
+    const cdEl = document.getElementById("node-pairing-countdown");
+    if (cdEl) {
+      const m = Math.floor(remSec / 60);
+      const s = remSec % 60;
+      cdEl.textContent = m + ":" + String(s).padStart(2, "0");
+    }
+  }, 1000);
+}
+
+function renderNodePairState() {
+  const idleEl = document.getElementById("node-pairing-idle");
+  const actEl = document.getElementById("node-pairing-active");
+  const codeEl = document.getElementById("node-pairing-code-val");
+  const cdEl = document.getElementById("node-pairing-countdown");
+  const tagEl = document.getElementById("node-pairing-tag");
+  if (!idleEl || !actEl) return;
+
+  if (!activeNodePair || Date.now() >= activeNodePair.expiresAtMs) {
+    idleEl.hidden = false;
+    actEl.hidden = true;
+    if (codeEl) codeEl.textContent = "----";
+    if (tagEl) tagEl.hidden = true;
+    return;
+  }
+  idleEl.hidden = true;
+  actEl.hidden = false;
+  if (codeEl) codeEl.textContent = activeNodePair.code;
+  const remSec = Math.max(0, Math.ceil((activeNodePair.expiresAtMs - Date.now()) / 1000));
+  if (cdEl) {
+    cdEl.textContent = Math.floor(remSec / 60) + ":" + String(remSec % 60).padStart(2, "0");
+  }
+  if (tagEl) {
+    tagEl.textContent = activeNodePair.node_id;
+    tagEl.hidden = false;
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && activeNodePair) {
+    if (Date.now() >= activeNodePair.expiresAtMs) clearNodePairState();
+    else renderNodePairState();
+  }
+});
+
+document.addEventListener("input", (ev) => {
+  const inp = ev.target.closest("input[data-acl-nodes]");
+  if (!inp) return;
+  const row = inp.closest("[data-grant-acl-row]");
+  const fid = row ? (row.dataset.familyId || "") : "";
+  if (!fid || !row) return;
+  const gwBtn = row.querySelector("[data-acl-gw]");
+  dirtyGrantAcls.set(fid, {
+    nodesRaw: inp.value,
+    globalWrite: !!(gwBtn && gwBtn.getAttribute("aria-checked") === "true")
+  });
+  const saveBtn = row.querySelector('[data-action="grant-acl-save"]');
+  if (saveBtn) saveBtn.classList.add("btn-primary");
+});
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Enter") return;
+  const inp = ev.target.closest("input[data-acl-nodes]");
+  if (!inp) return;
+  const row = inp.closest("[data-grant-acl-row]");
+  const saveBtn = row ? row.querySelector('[data-action="grant-acl-save"]') : null;
+  if (saveBtn) {
+    ev.preventDefault();
+    saveBtn.click();
+  }
+});
 
 async function loadNodesView() {
   try {
@@ -3600,6 +3842,7 @@ async function loadNodesView() {
     if (!resp.ok) return;
     latestNodesData = await resp.json();
     renderNodesView(latestNodesData);
+    renderNodeGuideSnippet();
   } catch (e) {}
 }
 
@@ -3610,73 +3853,166 @@ function renderNodesView(data) {
   if (warnEl) warnEl.hidden = !data.static_token_wildcard_warning;
 
   const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+  const activeNodes = nodes.filter(n => !n.revoked_at && n.status !== "revoked");
+  const onlineCnt = activeNodes.filter(n => n.status === "online").length;
+  const directCnt = activeNodes.filter(n => n.status === "online" && n.active_transport === "direct_mesh").length;
+  const sseCnt = activeNodes.filter(n => n.status === "online" && n.active_transport !== "direct_mesh").length;
+
   const badge = document.getElementById("nav-badge-nodes");
   if (badge) {
-    badge.textContent = String(nodes.length);
-    badge.hidden = nodes.length === 0;
+    badge.textContent = String(activeNodes.length);
+    badge.hidden = activeNodes.length === 0;
+  }
+
+  const pAllBtn = document.getElementById("btn-probe-all-nodes");
+  if (pAllBtn) {
+    pAllBtn.disabled = nodesProbingAll || activeNodes.length === 0;
+    pAllBtn.textContent = nodesProbingAll ? L.nodesProbingBtn : L.nodesProbeAllBtn;
   }
 
   const edge = data.edge || {};
-  const ksBadge = document.getElementById("edge-ks-badge");
-  const ksBtn = document.getElementById("btn-edge-ks-toggle");
-  if (ksBadge) {
-    ksBadge.textContent = edge.remote_rpc_paused ? "PAUSED" : (edge.enrolled ? ("Edge: " + edge.node_id) : "Active");
+  const isEdge = !!edge.enrolled;
+  const edgePaused = isEdge && !!edge.remote_rpc_paused;
+
+  const heroCard = document.getElementById("nodes-hero-card");
+  if (heroCard) heroCard.classList.toggle("is-paused", edgePaused);
+  const heroDot = document.getElementById("nodes-hero-dot");
+  if (heroDot) heroDot.className = "dot " + (edgePaused ? "paused" : "ok");
+  setText("nodes-hero-heading", edgePaused ? L.nodesHeroPaused : L.nodesHeroReady);
+  setText("nodes-role-pill", isEdge ? L.nodesRoleEdge(edge.node_id || "edge") : L.nodesRoleHubOnly);
+  setText("nodes-hero-count", L.nodesHeroCount(onlineCnt, activeNodes.length));
+
+  const ksInline = document.getElementById("edge-ks-inline");
+  if (ksInline) ksInline.hidden = !isEdge;
+  const ksBox = document.getElementById("edge-ks-box");
+  if (ksBox) ksBox.classList.toggle("active", edgePaused);
+  const ksSw = document.getElementById("edge-ks-switch");
+  if (ksSw) ksSw.setAttribute("aria-checked", String(edgePaused));
+  setText("edge-ks-sub", edgePaused ? L.edgeKsSubPaused : L.edgeKsSub);
+
+  setText("nodes-list-count-pill", L.nodesListCount(activeNodes.length));
+  const sumEl = document.getElementById("nodes-summary-bar");
+  if (sumEl) {
+    if (nodes.length) {
+      sumEl.hidden = false;
+      sumEl.innerHTML = '<div class="hub-stats"><span class="mono">' +
+        esc(L.nodesSummaryBar(onlineCnt, activeNodes.length, directCnt, sseCnt)) +
+        '</span></div>';
+    } else {
+      sumEl.hidden = true;
+      sumEl.innerHTML = "";
+    }
   }
-  if (ksBtn) {
-    ksBtn.textContent = edge.remote_rpc_paused ? L.edgeKsResume : L.edgeKsPause;
+
+  // Populate datalist for ACL input autocomplete
+  const dl = document.getElementById("acl-nodes-datalist");
+  if (dl) {
+    const opts = ["local", ...activeNodes.map(n => n.node_id).filter(Boolean)];
+    dl.innerHTML = opts.map(v => '<option value="' + esc(v) + '"></option>').join("");
   }
 
   const listWrap = document.getElementById("nodes-list-wrap");
   if (listWrap) {
     if (!nodes.length) {
-      listWrap.innerHTML = '<div class="empty-state">' + esc(L.nodesListEmpty) + '</div>';
+      listWrap.innerHTML = '<div class="panel"><div class="empty">' + esc(L.nodesListEmpty) + '</div></div>';
     } else {
-      listWrap.innerHTML = nodes.map(n => {
-        const nid = esc(n.node_id || "");
-        const trMode = esc(n.active_transport || "reverse_sse");
-        const prov = n.active_mesh_provider ? (":" + esc(n.active_mesh_provider)) : "";
-        const rtt = (n.probe_rtt_ms !== null && n.probe_rtt_ms !== undefined) ? (String(n.probe_rtt_ms) + "ms") : "-";
-        return (
-          '<div class="panel-row" style="justify-content:space-between;gap:10px;flex-wrap:wrap">' +
-            '<div>' +
-              '<strong class="mono">' + nid + '</strong> ' +
-              '<span class="pill">' + esc(n.status || "offline") + '</span> ' +
-              '<span class="meta-tag mono">' + trMode + prov + '</span> ' +
-              '<span class="meta-tag">' + esc(n.profile || "power") + '</span> ' +
-              '<span class="meta-tag mono">RTT ' + esc(rtt) + '</span>' +
+      listWrap.innerHTML = '<div class="hub-list">' + nodes.map(n => {
+        const nid = String(n.node_id || "");
+        const alias = String(n.alias || "").trim();
+        const displayLabel = alias || nid;
+        const isRevoked = !!(n.revoked_at || n.status === "revoked");
+        const isOnline = !isRevoked && n.status === "online";
+        const dotCls = isOnline ? "ok" : (isRevoked ? "danger" : "offline");
+        const stText = isRevoked ? L.nodesStatusRevoked : (isOnline ? L.nodesStatusOnline : L.nodesStatusOffline);
+        const isDirect = n.active_transport === "direct_mesh";
+        const trPillCls = isDirect ? "ok" : "info";
+        const trText = isDirect ? L.nodesTrDirect(n.active_mesh_provider || "") : L.nodesTrSse;
+        const prof = String(n.profile || "power").toLowerCase();
+        const profText = prof === "readonly" ? L.nodesProfileReadonly : (prof === "standard" ? L.nodesProfileStandard : L.nodesProfilePower);
+        const rtt = (n.probe_rtt_ms !== null && n.probe_rtt_ms !== undefined) ? (Number(n.probe_rtt_ms).toFixed(1) + " ms") : "-";
+        const subMeta = [n.os || "", n.shell_dialect || "", n.active_mesh_url || ""].filter(Boolean).join(" · ");
+        const detailObj = {
+          node_id: nid,
+          mesh_endpoints: n.mesh_endpoints || [],
+          conn_gen: n.conn_gen || "",
+          lease_epoch: n.lease_epoch ?? 1,
+          capabilities: n.capabilities || {}
+        };
+        return '<article class="hub-row' + (isRevoked ? ' is-disabled' : '') + '">' +
+          '<div class="hub-row-main">' +
+            '<div class="hub-row-id">' +
+              '<span class="dot ' + dotCls + '" aria-hidden="true"></span>' +
+              '<span class="hub-srv-name">' + esc(displayLabel) + '</span>' +
+              (alias && alias !== nid ? '<span class="meta-tag mono">' + esc(nid) + '</span>' : '') +
+              '<span class="meta-tag' + (isOnline ? ' ok' : (isRevoked ? ' err' : '')) + '">' + esc(stText) + '</span>' +
+              '<span class="pill ' + trPillCls + '">' + esc(trText) + '</span>' +
+              '<span class="meta-tag">' + esc(profText) + '</span>' +
+              '<span class="meta-tag mono">' + esc(rtt) + '</span>' +
             '</div>' +
-            '<div style="display:flex;gap:6px">' +
-              '<button type="button" class="btn btn-xs" data-action="node-probe" data-node-id="' + nid + '">' + esc(L.nodesProbeBtn) + '</button>' +
-              '<button type="button" class="btn btn-xs" style="color:var(--danger,#dc2626)" data-action="node-revoke" data-node-id="' + nid + '">' + esc(L.nodesRevokeBtn) + '</button>' +
+            '<div class="hub-row-acts">' +
+              (!isRevoked
+                ? '<button type="button" class="btn btn-ghost btn-xs" data-action="node-probe" data-node-id="' + esc(nid) + '"' + (nodesProbingAll ? ' disabled' : '') + '>' + esc(L.nodesProbeBtn) + '</button>' +
+                  '<button type="button" class="btn btn-danger btn-xs" data-action="node-revoke" data-node-id="' + esc(nid) + '" data-node-label="' + esc(displayLabel) + '">' + esc(L.nodesRevokeBtn) + '</button>'
+                : '') +
             '</div>' +
-          '</div>'
-        );
-      }).join("");
+          '</div>' +
+          '<div class="hub-row-sub">' +
+            (subMeta ? '<span class="hub-cmd">' + esc(subMeta) + '</span>' : '') +
+            '<details class="raw-details"><summary>' + esc(L.nodesDetailsDrawer) + '</summary><pre>' + esc(JSON.stringify(detailObj, null, 2)) + '</pre></details>' +
+          '</div>' +
+        '</article>';
+      }).join("") + '</div>';
     }
   }
 
   const grantsWrap = document.getElementById("nodes-grants-wrap");
   const grants = Array.isArray(data.grants) ? data.grants : [];
+  setText("nodes-grants-count-pill", L.nodesGrantsCount(grants.length));
   if (grantsWrap) {
     if (!grants.length) {
-      grantsWrap.innerHTML = '<div class="empty-state">' + esc(L.nodesGrantsEmpty) + '</div>';
+      grantsWrap.innerHTML = '<div class="empty">' + esc(L.nodesGrantsEmpty) + '</div>';
     } else {
-      grantsWrap.innerHTML = grants.map(g => {
-        const fid = esc(g.family_id || "");
-        const alias = esc(g.alias || g.client_name || fid);
-        const anodes = esc(Array.isArray(g.allowed_nodes) ? g.allowed_nodes.join(",") : "local");
-        const gwChecked = g.global_write ? " checked" : "";
-        return (
-          '<div class="panel-row" data-grant-acl-row style="justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-            '<div><strong>' + alias + '</strong> <span class="meta-tag mono">' + fid + '</span></div>' +
-            '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
-              '<input type="text" class="input mono" data-acl-nodes value="' + anodes + '" style="min-width:180px" placeholder="local,win-gpu">' +
-              '<label class="check-line"><input type="checkbox" data-acl-gw' + gwChecked + '><span>global_write</span></label>' +
-              '<button type="button" class="btn btn-xs btn-primary" data-action="grant-acl-save" data-family-id="' + fid + '">' + esc(L.nodesSaveAclBtn) + '</button>' +
-            '</div>' +
-          '</div>'
-        );
-      }).join("");
+      grantsWrap.innerHTML =
+        '<div class="table-wrapper" tabindex="0" role="region" aria-labelledby="nodes-grants-title"><table class="resp-table"><thead><tr>' +
+          '<th>' + esc(L.thClient) + '</th>' +
+          '<th>' + esc(L.nodesThNodes) + '</th>' +
+          '<th>' + esc(L.nodesThGlobalWrite) + '</th>' +
+          '<th>' + esc(L.thActions) + '</th>' +
+        '</tr></thead><tbody>' +
+        grants.map(g => {
+          const fid = String(g.family_id || "");
+          const alias = String(g.alias || "").trim();
+          const cname = String(g.client_name || "MCP Client");
+          const rhost = String(g.redirect_host || "").trim();
+          const shortId = fid.length > 18 ? (fid.slice(0, 10) + "..." + fid.slice(-4)) : fid;
+          const subParts = [rhost, shortId].filter(Boolean).join(" · ");
+          const draft = dirtyGrantAcls.get(fid);
+          const anodes = draft ? draft.nodesRaw : (Array.isArray(g.allowed_nodes) ? g.allowed_nodes.join(",") : "local");
+          const gwVal = draft ? !!draft.globalWrite : !!g.global_write;
+          const isDirty = !!draft;
+          return '<tr data-grant-acl-row data-family-id="' + esc(fid) + '">' +
+            '<td>' +
+              '<div class="oauth-client-line">' +
+                (alias
+                  ? ('<strong>' + esc(alias) + '</strong><span class="pill">' + esc(cname) + '</span>')
+                  : ('<strong>' + esc(cname) + '</strong>')) +
+              '</div>' +
+              (subParts ? '<span class="client-sub client-sub-clip" title="' + esc(subParts) + '">' + esc(subParts) + '</span>' : '') +
+            '</td>' +
+            '<td class="stack-val" data-label="' + esc(L.nodesThNodes) + '">' +
+              '<input type="text" class="input mono acl-nodes-input" data-acl-nodes list="acl-nodes-datalist" value="' + esc(anodes) + '" placeholder="local,win-gpu">' +
+            '</td>' +
+            '<td class="acl-switch-cell" data-label="' + esc(L.nodesThGlobalWrite) + '">' +
+              '<button type="button" class="switch sm" role="switch" data-acl-gw aria-checked="' + String(gwVal) + '" aria-label="' + esc(L.nodesThGlobalWrite) + '" data-action="acl-toggle-gw"></button>' +
+            '</td>' +
+            '<td data-label="' + esc(L.thActions) + '">' +
+              '<div class="oauth-acts">' +
+                '<button type="button" class="btn ' + (isDirty ? 'btn-primary ' : '') + 'btn-xs" data-action="grant-acl-save" data-family-id="' + esc(fid) + '">' + esc(L.nodesSaveAclBtn) + '</button>' +
+              '</div>' +
+            '</td>' +
+          '</tr>';
+        }).join("") +
+        '</tbody></table></div>';
     }
   }
 }

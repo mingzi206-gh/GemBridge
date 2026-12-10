@@ -392,55 +392,110 @@ __CONSOLE_CSS__
       <section class="view-section stack" id="view-nodes" hidden aria-labelledby="nodes-title">
         <div class="view-head">
           <div>
-            <h1 class="view-title" id="nodes-title">多设备节点 (Mesh Hub)</h1>
+            <h1 class="view-title" id="nodes-title">多设备节点</h1>
           </div>
           <div class="view-actions">
+            <button type="button" class="btn btn-sm" id="btn-probe-all-nodes" data-action="probe-all-nodes" disabled>探活全部</button>
             <button type="button" class="btn btn-sm" id="btn-refresh-nodes" data-action="refresh-nodes">刷新</button>
           </div>
         </div>
 
-        <div class="panel" id="nodes-wildcard-warn" hidden style="border-color:var(--danger,#dc2626);background:rgba(220,38,38,0.08)">
-          <div class="panel-row">
-            <strong id="nodes-wildcard-warn-text" style="color:var(--danger,#dc2626)">HIGH RISK: TASK_GATEWAY_ALLOWED_NODES includes '*' (static Bearer token can access ALL nodes).</strong>
-          </div>
+        <div class="nodes-warn-bar" id="nodes-wildcard-warn" role="alert" hidden>
+          <span id="nodes-wildcard-warn-text">高危提示：TASK_GATEWAY_ALLOWED_NODES 包含 '*'，静态令牌可访问全部节点；建议在 gateway.env 中改为显式节点白名单。</span>
         </div>
 
-        <div class="panel" id="edge-killswitch-card">
-          <div class="card-head">
-            <h2 class="card-title" id="edge-ks-title">本机 Edge 远程熔断开关 (Remote Kill Switch)</h2>
-            <span class="pill" id="edge-ks-badge">Local</span>
-          </div>
-          <p class="card-desc" id="edge-ks-desc">仅在本机 127.0.0.1 /ui 可用：立即暂停所有来自 Hub 的远程 RPC，或吊销本机 node_master_secret。</p>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
-            <button type="button" class="btn btn-sm" id="btn-edge-ks-toggle" data-action="edge-kill-toggle">暂停远程 RPC</button>
-            <button type="button" class="btn btn-sm" style="color:var(--danger,#dc2626)" id="btn-edge-ks-revoke" data-action="edge-kill-revoke">吊销本机节点密钥</button>
-          </div>
-        </div>
+        <article class="panel hero" id="nodes-hero-card">
+          <div class="panel-row hero-status-row">
+            <div class="hero-state-inline">
+              <span class="dot" id="nodes-hero-dot" aria-hidden="true"></span>
+              <h2 class="hero-heading" id="nodes-hero-heading">多设备路由就绪</h2>
+              <span class="pill" id="nodes-role-pill">仅 Hub 模式</span>
+              <span class="meta-tag" id="nodes-hero-count">0 在线 / 0 已注册</span>
+            </div>
 
-        <div class="panel">
-          <div class="card-head">
-            <h2 class="card-title" id="nodes-pair-title">配对新设备节点 (128-bit 一次性加入码)</h2>
+            <div class="edge-ks-inline" id="edge-ks-inline" hidden>
+              <div class="pause-box" id="edge-ks-box">
+                <div class="pause-box-text">
+                  <span class="pause-box-title" id="edge-ks-title">暂停远端调用</span>
+                  <span class="pause-box-sub" id="edge-ks-sub">拦截来自 Hub 的访问</span>
+                </div>
+                <button type="button" class="switch danger-sw" role="switch" id="edge-ks-switch" aria-checked="false" aria-labelledby="edge-ks-title" data-action="edge-kill-toggle"></button>
+              </div>
+              <button type="button" class="btn btn-danger btn-xs" id="btn-edge-ks-revoke" data-action="edge-kill-revoke">吊销本机密钥</button>
+            </div>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <input type="text" class="input mono" id="node-pair-id" placeholder="node_id (如 win-gpu)" style="min-width:180px">
-            <input type="text" class="input" id="node-pair-alias" placeholder="别名 (可选)" style="min-width:160px">
-            <button type="button" class="btn btn-primary btn-sm" id="btn-node-pair" data-action="node-pair">生成 2m 加入码</button>
-          </div>
-          <div id="node-pair-out" class="mono" style="margin-top:10px;font-size:12px;word-break:break-all" hidden></div>
-        </div>
 
-        <div class="panel">
-          <div class="card-head">
-            <h2 class="card-title" id="nodes-list-title">已注册远端节点</h2>
+          <div class="panel-row pairing-row" id="node-pairing-row">
+            <div class="pairing-left">
+              <span class="endpoint-k">JOIN</span>
+              <div class="pairing-info" id="node-pairing-idle">
+                <span class="pairing-hint" id="node-pairing-hint">生成一次性加入码，在目标设备运行加入命令即可安全接入。</span>
+              </div>
+              <div class="pairing-active" id="node-pairing-active" hidden>
+                <code class="pairing-code" id="node-pairing-code-val">----</code>
+                <span class="pill mono" id="node-pairing-countdown">2:00</span>
+                <span class="pill accent mono" id="node-pairing-tag" hidden></span>
+                <div class="node-pair-acts">
+                  <button type="button" class="btn btn-primary btn-xs" id="btn-copy-node-cmd" data-action="copy-node-cmd">复制加入命令</button>
+                  <button type="button" class="btn btn-xs" id="btn-copy-node-code" data-action="copy-node-code">复制加入码</button>
+                </div>
+              </div>
+            </div>
+            <div class="endpoint-btns pairing-controls">
+              <div class="node-pair-inputs">
+                <input type="text" class="input mono node-pair-id-in" id="node-pair-id" maxlength="32" placeholder="节点 ID (如 win-gpu)" aria-label="节点 ID">
+                <input type="text" class="input node-pair-alias-in" id="node-pair-alias" maxlength="48" placeholder="备注名称 (可选)" aria-label="备注名称">
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-node-pair" data-action="node-pair">生成 2 分钟加入码</button>
+            </div>
           </div>
+
+          <div class="panel-row guide-row">
+            <details class="guide" id="node-guide">
+              <summary id="node-guide-summary">新设备接入指南</summary>
+              <ol class="guide-steps" id="node-guide-steps"></ol>
+              <div class="connect-box">
+                <div class="connect-head">
+                  <div class="seg" role="group" aria-label="Node transport preset">
+                    <button type="button" data-node-guide-tab="easytier" aria-pressed="true" id="node-guide-tab-easytier">EasyTier</button>
+                    <button type="button" data-node-guide-tab="tailscale" aria-pressed="false" id="node-guide-tab-tailscale">Tailscale</button>
+                    <button type="button" data-node-guide-tab="wireguard" aria-pressed="false" id="node-guide-tab-wireguard">WireGuard</button>
+                    <button type="button" data-node-guide-tab="reverse_sse" aria-pressed="false" id="node-guide-tab-reverse">反向通道</button>
+                  </div>
+                  <button type="button" class="btn btn-xs" id="btn-copy-node-guide" data-action="copy-node-guide">复制命令</button>
+                </div>
+                <pre class="connect-pre" id="node-guide-snippet"></pre>
+              </div>
+            </details>
+          </div>
+        </article>
+
+        <div class="sec-group">
+          <div class="sec-head">
+            <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
+              <h2 class="sec-title" id="nodes-list-title">已注册远端节点</h2>
+              <span class="meta-tag" id="nodes-list-count-pill">0 台设备</span>
+            </div>
+          </div>
+          <div id="nodes-summary-bar" class="hub-toolbar" hidden></div>
           <div id="nodes-list-wrap"></div>
         </div>
 
-        <div class="panel">
-          <div class="card-head">
-            <h2 class="card-title" id="nodes-grants-title">OAuth 账号节点权限矩阵 (allowed_nodes / global_write)</h2>
+        <div class="sec-group">
+          <div class="sec-head">
+            <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
+              <h2 class="sec-title" id="nodes-grants-title">账号节点权限</h2>
+              <span class="meta-tag" id="nodes-grants-count-pill">0 个客户端</span>
+            </div>
+            <span class="sec-sub" id="nodes-grants-sub">按 OAuth 客户端控制可访问的设备与全局写入权限</span>
           </div>
-          <div id="nodes-grants-wrap"></div>
+          <div class="panel" id="nodes-grants-wrap"></div>
+          <datalist id="acl-nodes-datalist"><option value="local"></option></datalist>
+        </div>
+
+        <div class="quiet-note" role="note">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span id="nodes-quiet-note">默认采用最小权限隔离：新授权客户端仅可访问本机 (local)，且默认关闭跨设备全局写入。</span>
         </div>
       </section>
 
