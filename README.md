@@ -74,6 +74,8 @@ Paste this repository URL into Antigravity, Claude Code, Codex, or Cursor and as
 
 ## Connecting clients
 
+For the **Gemini macOS app** with a **Local MCP** connector, follow the [local setup and read-only test](examples/gemini-macos/). The app starts a small adapter that connects to GemBridge on the same Mac over loopback. For remote clients, use the HTTPS instructions below.
+
 1. Copy the HTTPS `/mcp` URL from the terminal output or from `http://127.0.0.1:8787/ui` (for example `https://<your-host>.ts.net/mcp`).
 2. Add it as a Custom MCP server in **Gemini Web**, **Claude Web**, **Meta Muse** (gives Muse Web full local Windows/macOS/Linux workspace + local `stdio` MCP access without a native desktop app), **Cursor**, **Claude Code**, **Antigravity**, or **VS Code**.
 3. For **OAuth 2.1 web clients**, generate a **2-minute one-time pairing code** via `gembridge pair` or click **Generate 2m Pairing Code** in `/ui`, then paste that `XXXX-XXXX` code into the local authorization page (so your master `TASK_GATEWAY_TOKEN` never touches a browser form). Pasting the master token directly also remains supported.

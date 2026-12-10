@@ -74,6 +74,8 @@ gembridge up --workspace /path/to/your/code --read-only # 只读审计模式（1
 
 ## 连接客户端
 
+如果你的 **Gemini macOS 客户端**里有「本地 MCP」选项，可以按[本机连接与只读测试示例](examples/gemini-macos/)配置。客户端会启动一个小脚本，通过本机回环地址连接 GemBridge。远程客户端请按下面的 HTTPS 步骤配置。
+
 1. 从终端输出或 `http://127.0.0.1:8787/ui` 复制 HTTPS `/mcp` 地址（例如 `https://<your-host>.ts.net/mcp`）。
 2. 在 **Gemini 网页端**、**Claude 网页端**、**Meta Muse**（无 Windows 原生客户端也可直接接管本机项目与本地 `stdio` MCP）、**Cursor**、**Claude Code**、**Antigravity** 或 **VS Code** 中添加自定义 MCP。
 3. **OAuth 2.1 网页端客户端（推荐配对码）**：执行 `gembridge pair` 或在 `/ui` 点击「生成 2 分钟配对码」，在本地授权页填入 8 位一次性 `XXXX-XXXX` 配对码即可完成授权，无需把主 Token 粘贴进浏览器表单（同时也兼容直接粘贴主 `TASK_GATEWAY_TOKEN`）。
