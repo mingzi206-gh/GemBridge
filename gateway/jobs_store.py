@@ -24,15 +24,17 @@ from .security import audit_event
 
 
 _SQLITE_LOCK_RETRIES = 3
+_SQLITE_BUSY_TIMEOUT_MS = 2000
 
 
-def _connect_jobs_db(ctx: GatewayContext) -> sqlite3.Connection:
-    """Open a WAL-tuned SQLite connection to `task_jobs.db` with 5000ms busy_timeout."""
+def _connect_jobs_db(ctx: GatewayContext, *, busy_timeout_ms: int = _SQLITE_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
+    """Open a WAL-tuned SQLite connection to `task_jobs.db` with bounded busy_timeout."""
     ctx.jobs_db.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(ctx.jobs_db), timeout=10.0)
+    timeout_s = max(1.0, (busy_timeout_ms / 1000.0) + 1.0)
+    conn = sqlite3.connect(str(ctx.jobs_db), timeout=timeout_s)
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)};")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA temp_store=MEMORY;")
     except Exception:
@@ -148,6 +150,10 @@ def _db_exec(
             conn.commit()
             return None
         except sqlite3.OperationalError as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
             msg = str(exc).lower()
             if attempt + 1 < _SQLITE_LOCK_RETRIES and ("locked" in msg or "busy" in msg):
                 time.sleep(0.05 * (attempt + 1))

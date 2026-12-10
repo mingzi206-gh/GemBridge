@@ -19,7 +19,6 @@ import secrets
 import shutil
 import subprocess
 import threading
-import time
 from typing import Any
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -991,8 +990,7 @@ def find_executable_safe(
 
 
 _RG_DISCOVERY_LOCK = threading.Lock()
-_RG_DISCOVERY_CACHE: dict[tuple[str, str, str, str], tuple[float, str | None]] = {}
-_RG_NEGATIVE_CACHE_TTL_S = 30.0
+_RG_DISCOVERY_CACHE: dict[tuple[str, ...], str] = {}
 
 
 def clear_rg_discovery_cache() -> None:
@@ -1002,7 +1000,7 @@ def clear_rg_discovery_cache() -> None:
 
 
 def _iter_common_rg_fallbacks():
-    """Lazily yield common local ripgrep (`rg` / `rg.exe`) paths (O(1) fixed paths first, shallow globs only on miss)."""
+    """Yield explicit non-wildcard local ripgrep (`rg` / `rg.exe`) install locations."""
     home = Path.home()
     if os.name != "nt":
         for cand in (
@@ -1016,7 +1014,6 @@ def _iter_common_rg_fallbacks():
         return
 
     la = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData/Local"))
-    ra = Path(os.environ.get("APPDATA") or (home / "AppData/Roaming"))
     pf = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
     pd = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
     vsc_sub = Path("resources/app/node_modules/@vscode/ripgrep/bin/rg.exe")
@@ -1024,43 +1021,19 @@ def _iter_common_rg_fallbacks():
     for fixed in (
         home / ".local/bin/rg.exe",
         home / ".cargo/bin/rg.exe",
-        home / "scoop/shims/rg.exe",
-        home / "scoop/apps/ripgrep/current/rg.exe",
-        la / "Microsoft/WinGet/Links/rg.exe",
         pd / "chocolatey/bin/rg.exe",
         pf / "ripgrep/rg.exe",
         pf / "Git/usr/bin/rg.exe",
         pf / "Git/mingw64/bin/rg.exe",
+        pf / "Microsoft VS Code" / vsc_sub,
+        pf / "Cursor" / vsc_sub,
         la / "Programs/Git/usr/bin/rg.exe",
         la / "Programs/Git/mingw64/bin/rg.exe",
-        ra / "npm/node_modules/@anthropic-ai/claude-code/vendor/ripgrep/x64-win32/rg.exe",
-        ra / "npm/node_modules/@anthropic-ai/claude-code/vendor/ripgrep/arm64-win32/rg.exe",
         la / "Programs/Microsoft VS Code" / vsc_sub,
         la / "Programs/Microsoft VS Code Insiders" / vsc_sub,
-        pf / "Microsoft VS Code" / vsc_sub,
         la / "Programs/Cursor" / vsc_sub,
-        pf / "Cursor" / vsc_sub,
-        la / "Programs/Windsurf" / vsc_sub,
-        la / "Programs/orca/resources/ripgrep/win32-x64/rg.exe",
-        la / "Programs/orca/resources/ripgrep/win32-arm64/rg.exe",
     ):
         yield fixed
-
-    for base_dir, pat in (
-        (la / "Microsoft/WinGet/Packages", "BurntSushi.ripgrep*/*/rg.exe"),
-        (la / "Microsoft/WinGet/Packages", "BurntSushi.ripgrep*/rg.exe"),
-        (la / "Programs", "*/resources/ripgrep/*/rg.exe"),
-        (la / "Programs", "*/resources/app/node_modules/@vscode/ripgrep/bin/rg.exe"),
-        (la / "AnthropicClaude", "app-*/resources/ripgrep/*/rg.exe"),
-        (la / "AnthropicClaude", "app-*/resources/rg.exe"),
-        (pf / "WindowsApps", "OpenAI.Codex_*/app/resources/rg.exe"),
-    ):
-        try:
-            if base_dir.is_dir():
-                for match in sorted(base_dir.glob(pat), reverse=True)[:4]:
-                    yield match
-        except OSError:
-            continue
 
 
 def find_real_rg(shim_dir: Path | None = None) -> str | None:
@@ -1070,25 +1043,27 @@ def find_real_rg(shim_dir: Path | None = None) -> str | None:
         os.environ.get("LAGK_REAL_RG_PATH", ""),
         os.environ.get("PATH", ""),
         str(Path.home()),
+        os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("ProgramFiles", ""),
+        os.environ.get("ProgramData", ""),
     )
-    now = time.monotonic()
     with _RG_DISCOVERY_LOCK:
-        hit = _RG_DISCOVERY_CACHE.get(cache_key)
-        if hit is not None:
-            ts, cached_p = hit
-            if cached_p is not None:
-                try:
-                    if Path(cached_p).is_file():
-                        return cached_p
-                except OSError:
-                    pass
-            elif (now - ts) < _RG_NEGATIVE_CACHE_TTL_S:
-                return None
+        cached_p = _RG_DISCOVERY_CACHE.get(cache_key)
+    if cached_p is not None:
+        try:
+            cp = Path(cached_p)
+            if cp.is_file() and not is_link_or_junction(cp) and (os.name == "nt" or os.access(cp, os.X_OK)):
+                return cached_p
+        except OSError:
+            pass
+        with _RG_DISCOVERY_LOCK:
+            _RG_DISCOVERY_CACHE.pop(cache_key, None)
     resolved = _find_real_rg_uncached(shim_dir)
-    with _RG_DISCOVERY_LOCK:
-        if len(_RG_DISCOVERY_CACHE) >= 32:
-            _RG_DISCOVERY_CACHE.clear()
-        _RG_DISCOVERY_CACHE[cache_key] = (now, resolved)
+    if resolved is not None:
+        with _RG_DISCOVERY_LOCK:
+            if len(_RG_DISCOVERY_CACHE) >= 32:
+                _RG_DISCOVERY_CACHE.clear()
+            _RG_DISCOVERY_CACHE[cache_key] = resolved
     return resolved
 
 
@@ -1153,8 +1128,15 @@ def _find_real_rg_uncached(shim_dir: Path | None = None) -> str | None:
 
     for fallback in _iter_common_rg_fallbacks():
         try:
-            if fallback.is_file() and not _is_shim(fallback):
-                return str(fallback.resolve())
+            if is_link_or_junction(fallback):
+                continue
+            if not fallback.is_file():
+                continue
+            if os.name != "nt" and not os.access(fallback, os.X_OK):
+                continue
+            if _is_shim(fallback):
+                continue
+            return str(fallback.resolve())
         except OSError:
             continue
     return None

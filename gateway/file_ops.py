@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+from collections.abc import Sequence
 import csv
 import fnmatch
 import functools
@@ -166,7 +167,7 @@ def _normalize_rg_output_line(
             cand_p = line[: cm.start()]
             if not cand_p:
                 continue
-            disp = _resolve_and_format_rg_path(ctx, cand_p, base_root, root_prefix)
+            disp = _resolve_and_format_rg_path(ctx, cand_p, base_root, root_prefix, path_cache)
             if disp:
                 cand_full = Path(cand_p) if Path(cand_p).is_absolute() else (base_root / cand_p)
                 if cand_full.is_file():
@@ -174,7 +175,7 @@ def _normalize_rg_output_line(
         # Fallback if file vanished mid-scan
         cm_first = re.match(r"^(.+?)-(\d+)-(.*)$", line)
         if cm_first:
-            disp = _resolve_and_format_rg_path(ctx, cm_first.group(1), base_root, root_prefix)
+            disp = _resolve_and_format_rg_path(ctx, cm_first.group(1), base_root, root_prefix, path_cache)
             if disp:
                 return f"{disp}-{cm_first.group(2)}-{ctx.redact(cm_first.group(3))}"
     return None

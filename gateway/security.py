@@ -345,18 +345,24 @@ def _read_tail_utf8_lines(path: Path, limit: int, *, chunk_bytes: int = 65536, m
         return []
     chunks: list[bytes] = []
     scanned = 0
-    nl_count = 0
     with path.open("rb") as fh:
         fh.seek(0, os.SEEK_END)
         pos = fh.tell()
-        while pos > 0 and scanned < max_scan_bytes and nl_count <= limit + 1:
+        while pos > 0 and scanned < max_scan_bytes:
             step = min(chunk_bytes, pos, max_scan_bytes - scanned)
             pos -= step
             fh.seek(pos, os.SEEK_SET)
             data = fh.read(step)
+            if not data:
+                break
             chunks.append(data)
             scanned += len(data)
-            nl_count += data.count(b"\n")
+            raw_lines = b"".join(reversed(chunks)).splitlines()
+            if pos > 0 and raw_lines:
+                raw_lines = raw_lines[1:]
+            non_empty = sum(1 for raw_ln in raw_lines if raw_ln.strip())
+            if non_empty >= limit:
+                break
     if not chunks:
         return []
     all_lines = b"".join(reversed(chunks)).decode("utf-8", errors="replace").splitlines()

@@ -598,15 +598,31 @@ def _resolve_context_security_profile(
 
 
 DEFAULT_LOG_MAX_BYTES = 25 * 1024 * 1024
+_LOG_ROLLOVER_COOLDOWN_SEC = 30.0
 
 
 class _WindowsSafeRotatingFileHandler(RotatingFileHandler):
     """Size-bounded RotatingFileHandler resilient against transient Windows WinError 32 file locks."""
 
+    def __init__(self, *args: Any, cooldown_sec: float = _LOG_ROLLOVER_COOLDOWN_SEC, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._rollover_cooldown_sec = max(0.0, float(cooldown_sec))
+        self._rollover_blocked_until: float = 0.0
+
+    def shouldRollover(self, record: logging.LogRecord) -> int:
+        if self._rollover_blocked_until > 0.0 and time.monotonic() < self._rollover_blocked_until:
+            return 0
+        return super().shouldRollover(record)
+
     def doRollover(self) -> None:
+        now = time.monotonic()
+        if self._rollover_blocked_until > 0.0 and now < self._rollover_blocked_until:
+            return
         try:
             super().doRollover()
+            self._rollover_blocked_until = 0.0
         except PermissionError:
+            self._rollover_blocked_until = time.monotonic() + self._rollover_cooldown_sec
             if self.stream is None and not self.delay:
                 try:
                     self.stream = self._open()
@@ -614,8 +630,18 @@ class _WindowsSafeRotatingFileHandler(RotatingFileHandler):
                     pass
 
 
-def _resolve_log_max_bytes() -> int:
-    raw = os.environ.get("TASK_GATEWAY_LOG_MAX_MB", "").strip()
+def _resolve_log_max_bytes(
+    *,
+    env_file_map: dict[str, str] | None = None,
+    env_overrides: dict[str, str] | None = None,
+) -> int:
+    raw = ""
+    if env_overrides is not None and "TASK_GATEWAY_LOG_MAX_MB" in env_overrides:
+        raw = str(env_overrides.get("TASK_GATEWAY_LOG_MAX_MB") or "").strip()
+    elif env_file_map is not None and "TASK_GATEWAY_LOG_MAX_MB" in env_file_map:
+        raw = str(env_file_map.get("TASK_GATEWAY_LOG_MAX_MB") or "").strip()
+    else:
+        raw = os.environ.get("TASK_GATEWAY_LOG_MAX_MB", "").strip()
     if raw:
         try:
             return max(5, min(100, int(raw))) * 1024 * 1024
@@ -814,7 +840,21 @@ def init_context(
         on_update=on_runtime_update,
     )
 
-    main_log, audit_log_inst, logger_names = _create_isolated_loggers(log_dir, audit_log)
+    log_max_bytes = (
+        _get_int(
+            "TASK_GATEWAY_LOG_MAX_MB",
+            DEFAULT_LOG_MAX_BYTES // (1024 * 1024),
+            5,
+            100,
+        )
+        * 1024
+        * 1024
+    )
+    main_log, audit_log_inst, logger_names = _create_isolated_loggers(
+        log_dir,
+        audit_log,
+        max_bytes=log_max_bytes,
+    )
     oauth_store = mcp_server.OAuthStore(oauth_db, runtime.get_api_token())
     notify_hub = mcp_server.MCPNotificationHub(max_global=sse_max_global, max_per_session=sse_max_per_session)
 
