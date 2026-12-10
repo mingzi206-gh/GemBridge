@@ -63,6 +63,11 @@ __CONSOLE_CSS__
         <span class="nav-label" id="nav-lbl-hub">MCP 聚合</span>
         <span class="nav-badge" id="nav-badge-hub" hidden>0</span>
       </button>
+      <button type="button" class="nav-btn" data-view="nodes">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="7" height="6" rx="1.5"/><rect x="14" y="4" width="7" height="6" rx="1.5"/><rect x="8.5" y="14" width="7" height="6" rx="1.5"/><path d="M6.5 10v2.5h11V10M12 12.5V14"/></svg>
+        <span class="nav-label" id="nav-lbl-nodes">多设备节点</span>
+        <span class="nav-badge" id="nav-badge-nodes" hidden>0</span>
+      </button>
       <button type="button" class="nav-btn" data-view="memory">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M8 7h8"/><path d="M8 11h6"/></svg>
         <span class="nav-label" id="nav-lbl-memory">记忆与协作</span>
@@ -381,6 +386,62 @@ __CONSOLE_CSS__
 
         <div id="hub-summary-bar" class="hub-toolbar"></div>
         <div id="hub-wrap"></div>
+      </section>
+
+      <!-- View 3.5: Multi-Device Mesh Nodes & ACLs -->
+      <section class="view-section stack" id="view-nodes" hidden aria-labelledby="nodes-title">
+        <div class="view-head">
+          <div>
+            <h1 class="view-title" id="nodes-title">多设备节点 (Mesh Hub)</h1>
+          </div>
+          <div class="view-actions">
+            <button type="button" class="btn btn-sm" id="btn-refresh-nodes" data-action="refresh-nodes">刷新</button>
+          </div>
+        </div>
+
+        <div class="panel" id="nodes-wildcard-warn" hidden style="border-color:var(--danger,#dc2626);background:rgba(220,38,38,0.08)">
+          <div class="panel-row">
+            <strong id="nodes-wildcard-warn-text" style="color:var(--danger,#dc2626)">HIGH RISK: TASK_GATEWAY_ALLOWED_NODES includes '*' (static Bearer token can access ALL nodes).</strong>
+          </div>
+        </div>
+
+        <div class="panel" id="edge-killswitch-card">
+          <div class="card-head">
+            <h2 class="card-title" id="edge-ks-title">本机 Edge 远程熔断开关 (Remote Kill Switch)</h2>
+            <span class="pill" id="edge-ks-badge">Local</span>
+          </div>
+          <p class="card-desc" id="edge-ks-desc">仅在本机 127.0.0.1 /ui 可用：立即暂停所有来自 Hub 的远程 RPC，或吊销本机 node_master_secret。</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+            <button type="button" class="btn btn-sm" id="btn-edge-ks-toggle" data-action="edge-kill-toggle">暂停远程 RPC</button>
+            <button type="button" class="btn btn-sm" style="color:var(--danger,#dc2626)" id="btn-edge-ks-revoke" data-action="edge-kill-revoke">吊销本机节点密钥</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="card-head">
+            <h2 class="card-title" id="nodes-pair-title">配对新设备节点 (128-bit 一次性加入码)</h2>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input type="text" class="input mono" id="node-pair-id" placeholder="node_id (如 win-gpu)" style="min-width:180px">
+            <input type="text" class="input" id="node-pair-alias" placeholder="别名 (可选)" style="min-width:160px">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-node-pair" data-action="node-pair">生成 2m 加入码</button>
+          </div>
+          <div id="node-pair-out" class="mono" style="margin-top:10px;font-size:12px;word-break:break-all" hidden></div>
+        </div>
+
+        <div class="panel">
+          <div class="card-head">
+            <h2 class="card-title" id="nodes-list-title">已注册远端节点</h2>
+          </div>
+          <div id="nodes-list-wrap"></div>
+        </div>
+
+        <div class="panel">
+          <div class="card-head">
+            <h2 class="card-title" id="nodes-grants-title">OAuth 账号节点权限矩阵 (allowed_nodes / global_write)</h2>
+          </div>
+          <div id="nodes-grants-wrap"></div>
+        </div>
       </section>
 
       <!-- View 4: Memory & Collab Board -->

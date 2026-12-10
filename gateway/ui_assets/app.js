@@ -215,12 +215,15 @@ function resetSigs() {
 }
 
 function setView(v) {
-  if (!["overview", "workspace", "hub", "memory", "runtime", "activity"].includes(v)) v = "overview";
+  if (!["overview", "workspace", "hub", "nodes", "memory", "runtime", "activity"].includes(v)) v = "overview";
   currentView = v;
   try { localStorage.setItem("gembridge-view", v); } catch (e) {}
   syncVisibleView();
   if (v === "hub" && hubPresets === null && !hubPresetsLoading) {
     loadHubPresets(false);
+  }
+  if (v === "nodes") {
+    loadNodesView();
   }
   if (v === "memory") {
     syncMemorySubTabUI();
@@ -231,7 +234,7 @@ function setView(v) {
 function syncVisibleView() {
   const isSetup = !!(latestData && latestData.setup_required);
   document.getElementById("view-onboarding").hidden = !isSetup;
-  ["overview", "workspace", "hub", "memory", "runtime", "activity"].forEach(v => {
+  ["overview", "workspace", "hub", "nodes", "memory", "runtime", "activity"].forEach(v => {
     const sec = document.getElementById("view-" + v);
     if (sec) sec.hidden = isSetup || (currentView !== v);
   });
@@ -290,6 +293,21 @@ function applyStaticLabels() {
 
   // Overview
   setText("ov-title", L.ovTitle);
+  setText("nodes-title", L.nodesTitle);
+  setText("btn-refresh-nodes", L.refreshNow);
+  setText("nodes-wildcard-warn-text", L.nodesWildcardWarn);
+  setText("edge-ks-title", L.edgeKsTitle);
+  setText("edge-ks-desc", L.edgeKsDesc);
+  setText("btn-edge-ks-revoke", L.edgeKsRevoke);
+  setText("nodes-pair-title", L.nodesPairTitle);
+  setText("btn-node-pair", L.nodesPairBtn);
+  setText("nodes-list-title", L.nodesListTitle);
+  setText("nodes-grants-title", L.nodesGrantsTitle);
+  const npId = document.getElementById("node-pair-id");
+  if (npId) npId.placeholder = L.nodesPairIdPh;
+  const npAl = document.getElementById("node-pair-alias");
+  if (npAl) npAl.placeholder = L.nodesPairAliasPh;
+  if (latestNodesData) renderNodesView(latestNodesData);
   setText("ov-sub", L.ovSub);
   setText("btn-refresh-ov", L.refreshNow);
   setText("pause-title", L.pauseTitle);
@@ -3342,6 +3360,71 @@ document.addEventListener("click", async (ev) => {
       showToast(L.toastHandoffCopied);
       return;
     }
+    if (act === "refresh-nodes") {
+      await loadNodesView();
+      return;
+    }
+    if (act === "node-pair") {
+      const nidEl = document.getElementById("node-pair-id");
+      const alEl = document.getElementById("node-pair-alias");
+      const nid = (nidEl && nidEl.value || "").trim();
+      const alias = (alEl && alEl.value || "").trim();
+      if (!nid) { showToast(L.toastNodeIdRequired); return; }
+      const res = await apiPost("/_local/api/nodes/pair", { node_id: nid, alias });
+      const outEl = document.getElementById("node-pair-out");
+      if (outEl) {
+        const pubUrl = (latestNodesData && latestNodesData.public_url) || window.location.origin;
+        outEl.textContent = "Code (" + (res.ttl_sec || 120) + "s): " + res.code + "  |  gembridge node join " + pubUrl + " --code " + res.code;
+        outEl.hidden = false;
+      }
+      showToast(L.toastNodePairGen);
+      return;
+    }
+    if (act === "node-revoke") {
+      const nid = actEl.dataset.nodeId || "";
+      if (!nid) return;
+      await apiPost("/_local/api/nodes/" + encodeURIComponent(nid) + "/revoke", {});
+      showToast(L.toastNodeRevoked(nid));
+      await loadNodesView();
+      return;
+    }
+    if (act === "node-probe") {
+      const nid = actEl.dataset.nodeId || "";
+      if (!nid) return;
+      const res = await apiPost("/_local/api/nodes/" + encodeURIComponent(nid) + "/probe", {});
+      showToast(res.ok ? L.toastNodeProbeOk(res.rtt_ms || 0) : L.toastNodeProbeFail(res.error || ""));
+      await loadNodesView();
+      return;
+    }
+    if (act === "grant-acl-save") {
+      const fid = actEl.dataset.familyId || "";
+      const row = actEl.closest("[data-grant-acl-row]");
+      if (!fid || !row) return;
+      const nodesIn = row.querySelector("input[data-acl-nodes]");
+      const gwIn = row.querySelector("input[data-acl-gw]");
+      const allowedNodes = (nodesIn ? nodesIn.value : "local").split(/[,;\s]+/).map(s => s.trim()).filter(Boolean);
+      const globalWrite = !!(gwIn && gwIn.checked);
+      await apiPost("/_local/api/oauth/grants/" + encodeURIComponent(fid) + "/acl", {
+        allowed_nodes: allowedNodes,
+        global_write: globalWrite
+      });
+      showToast(L.toastGrantAclSaved);
+      await loadNodesView();
+      return;
+    }
+    if (act === "edge-kill-toggle") {
+      const paused = !!(latestNodesData && latestNodesData.edge && latestNodesData.edge.remote_rpc_paused);
+      await apiPost("/_local/api/edge/kill-switch", { action: paused ? "resume" : "pause" });
+      showToast(paused ? L.toastEdgeResumed : L.toastEdgePaused);
+      await loadNodesView();
+      return;
+    }
+    if (act === "edge-kill-revoke") {
+      await apiPost("/_local/api/edge/kill-switch", { action: "revoke" });
+      showToast(L.toastEdgeRevoked);
+      await loadNodesView();
+      return;
+    }
   } catch (e) {
     if (act === "complete-onboarding") setDlgErr("ob-err", e.message);
     else showToast(L.toastErr(e.message));
@@ -3509,6 +3592,95 @@ if (visionProvSelect) {
   visionProvSelect.addEventListener("change", syncVisionDialogFields);
 }
 
+let latestNodesData = null;
+
+async function loadNodesView() {
+  try {
+    const resp = await fetch("/_local/api/nodes", { cache: "no-store" });
+    if (!resp.ok) return;
+    latestNodesData = await resp.json();
+    renderNodesView(latestNodesData);
+  } catch (e) {}
+}
+
+function renderNodesView(data) {
+  if (!data) return;
+  const L = tr();
+  const warnEl = document.getElementById("nodes-wildcard-warn");
+  if (warnEl) warnEl.hidden = !data.static_token_wildcard_warning;
+
+  const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+  const badge = document.getElementById("nav-badge-nodes");
+  if (badge) {
+    badge.textContent = String(nodes.length);
+    badge.hidden = nodes.length === 0;
+  }
+
+  const edge = data.edge || {};
+  const ksBadge = document.getElementById("edge-ks-badge");
+  const ksBtn = document.getElementById("btn-edge-ks-toggle");
+  if (ksBadge) {
+    ksBadge.textContent = edge.remote_rpc_paused ? "PAUSED" : (edge.enrolled ? ("Edge: " + edge.node_id) : "Active");
+  }
+  if (ksBtn) {
+    ksBtn.textContent = edge.remote_rpc_paused ? L.edgeKsResume : L.edgeKsPause;
+  }
+
+  const listWrap = document.getElementById("nodes-list-wrap");
+  if (listWrap) {
+    if (!nodes.length) {
+      listWrap.innerHTML = '<div class="empty-state">' + esc(L.nodesListEmpty) + '</div>';
+    } else {
+      listWrap.innerHTML = nodes.map(n => {
+        const nid = esc(n.node_id || "");
+        const trMode = esc(n.active_transport || "reverse_sse");
+        const prov = n.active_mesh_provider ? (":" + esc(n.active_mesh_provider)) : "";
+        const rtt = (n.probe_rtt_ms !== null && n.probe_rtt_ms !== undefined) ? (String(n.probe_rtt_ms) + "ms") : "-";
+        return (
+          '<div class="panel-row" style="justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+            '<div>' +
+              '<strong class="mono">' + nid + '</strong> ' +
+              '<span class="pill">' + esc(n.status || "offline") + '</span> ' +
+              '<span class="meta-tag mono">' + trMode + prov + '</span> ' +
+              '<span class="meta-tag">' + esc(n.profile || "power") + '</span> ' +
+              '<span class="meta-tag mono">RTT ' + esc(rtt) + '</span>' +
+            '</div>' +
+            '<div style="display:flex;gap:6px">' +
+              '<button type="button" class="btn btn-xs" data-action="node-probe" data-node-id="' + nid + '">' + esc(L.nodesProbeBtn) + '</button>' +
+              '<button type="button" class="btn btn-xs" style="color:var(--danger,#dc2626)" data-action="node-revoke" data-node-id="' + nid + '">' + esc(L.nodesRevokeBtn) + '</button>' +
+            '</div>' +
+          '</div>'
+        );
+      }).join("");
+    }
+  }
+
+  const grantsWrap = document.getElementById("nodes-grants-wrap");
+  const grants = Array.isArray(data.grants) ? data.grants : [];
+  if (grantsWrap) {
+    if (!grants.length) {
+      grantsWrap.innerHTML = '<div class="empty-state">' + esc(L.nodesGrantsEmpty) + '</div>';
+    } else {
+      grantsWrap.innerHTML = grants.map(g => {
+        const fid = esc(g.family_id || "");
+        const alias = esc(g.alias || g.client_name || fid);
+        const anodes = esc(Array.isArray(g.allowed_nodes) ? g.allowed_nodes.join(",") : "local");
+        const gwChecked = g.global_write ? " checked" : "";
+        return (
+          '<div class="panel-row" data-grant-acl-row style="justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+            '<div><strong>' + alias + '</strong> <span class="meta-tag mono">' + fid + '</span></div>' +
+            '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+              '<input type="text" class="input mono" data-acl-nodes value="' + anodes + '" style="min-width:180px" placeholder="local,win-gpu">' +
+              '<label class="check-line"><input type="checkbox" data-acl-gw' + gwChecked + '><span>global_write</span></label>' +
+              '<button type="button" class="btn btn-xs btn-primary" data-action="grant-acl-save" data-family-id="' + fid + '">' + esc(L.nodesSaveAclBtn) + '</button>' +
+            '</div>' +
+          '</div>'
+        );
+      }).join("");
+    }
+  }
+}
+
 wireAllDialogs();
 applyTheme(document.documentElement.dataset.theme || "light", false);
 applyStaticLabels();
@@ -3517,6 +3689,9 @@ syncMemorySubTabUI();
 refresh(false);
 if (currentView === "hub") {
   loadHubPresets(false);
+}
+if (currentView === "nodes") {
+  loadNodesView();
 }
 if (currentView === "memory") {
   ensureMemoryViewLoaded();
