@@ -186,11 +186,18 @@ __CONSOLE_CSS__
                 <code class="pairing-code" id="pairing-code-val">----</code>
                 <span class="pill mono" id="pairing-countdown">2:00</span>
                 <span class="pill accent mono" id="pairing-alias-tag" hidden></span>
+                <span class="pill warn mono" id="pairing-profile-tag" hidden style="display:none"></span>
                 <span class="pairing-sub-hint" id="pairing-active-hint">粘贴到 OAuth 授权页即可，一次性有效。</span>
               </div>
             </div>
             <div class="endpoint-btns pairing-controls">
               <input type="text" class="input mono pairing-alias-input" id="pairing-alias-input" maxlength="48" placeholder="可选别名如 web-architect" aria-label="客户端别名">
+              <select class="select mem-select" id="pairing-profile-select" aria-label="配对权限上限" style="width:auto;min-width:108px">
+                <option value="inherit" selected>跟随网关</option>
+                <option value="readonly">只读</option>
+                <option value="standard">标准</option>
+                <option value="power">强力</option>
+              </select>
               <button type="button" class="btn btn-primary btn-sm" id="btn-copy-pair" data-action="copy-pairing-code" hidden>复制配对码</button>
               <button type="button" class="btn btn-sm" id="btn-gen-pair" data-action="gen-pairing-code">生成 2 分钟配对码</button>
             </div>

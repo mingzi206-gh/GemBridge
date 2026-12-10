@@ -10,7 +10,7 @@ specific `GatewayContext`, plus the handler dispatch dictionary consumed by
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -73,7 +73,58 @@ from .state import (
     handle_spec,
 )
 
+ROUTE_ACCESS_MAP: dict[tuple[str, str], Literal["read", "write", "mixed"]] = {
+    ("GET", "/health"): "read",
+    ("GET", "/v1/spec"): "read",
+    ("GET", "/v1/files/list"): "read",
+    ("POST", "/v1/files/glob"): "read",
+    ("POST", "/v1/files/search"): "read",
+    ("POST", "/v1/files/search_batch"): "read",
+    ("POST", "/v1/files/outline"): "read",
+    ("POST", "/v1/files/read"): "read",
+    ("POST", "/v1/files/read_batch"): "read",
+    ("POST", "/v1/files/read_image"): "read",
+    ("POST", "/v1/office/read"): "read",
+    ("POST", "/v1/office/write"): "write",
+    ("POST", "/v1/files/patch"): "write",
+    ("POST", "/v1/files/patch_multi"): "write",
+    ("POST", "/v1/files/write"): "write",
+    ("POST", "/v1/files/move"): "write",
+    ("POST", "/v1/files/delete"): "write",
+    ("POST", "/v1/net/local_http"): "mixed",
+    ("POST", "/v1/desktop/handoff"): "write",
+    ("POST", "/v1/shell"): "write",
+    ("POST", "/v1/exec"): "mixed",
+    ("POST", "/v1/procs/start"): "write",
+    ("POST", "/v1/procs/read"): "write",
+    ("POST", "/v1/procs/{proc_id}/read"): "write",
+    ("POST", "/v1/procs/write"): "write",
+    ("POST", "/v1/procs/{proc_id}/write"): "write",
+    ("GET", "/v1/procs/list"): "write",
+    ("POST", "/v1/procs/stop"): "write",
+    ("GET", "/v1/checkpoints"): "read",
+    ("GET", "/v1/checkpoints/{cp_id}/diff"): "read",
+    ("POST", "/v1/checkpoints/{cp_id}/diff"): "read",
+    ("POST", "/v1/checkpoints/{cp_id}/restore"): "write",
+    ("GET", "/v1/memory"): "read",
+    ("POST", "/v1/memory"): "write",
+    ("POST", "/v1/memory/get"): "read",
+    ("GET", "/v1/memory/export"): "read",
+    ("DELETE", "/v1/memory/{mem_id}"): "write",
+    ("GET", "/v1/collab/posts"): "read",
+    ("POST", "/v1/collab/posts"): "write",
+    ("GET", "/v1/collab/resume"): "read",
+    ("GET", "/v1/collab/leases"): "read",
+    ("POST", "/v1/collab/leases"): "write",
+    ("POST", "/v1/collab/leases/release"): "write",
+    ("POST", "/jobs"): "mixed",
+    ("GET", "/jobs"): "read",
+    ("GET", "/jobs/{job_id}"): "read",
+    ("POST", "/jobs/{job_id}/cancel"): "write",
+}
+
 __all__ = [
+    "ROUTE_ACCESS_MAP",
     "_AUTO_COMPACT_EXEMPT_SHELL_RE",
     "_NoRedirectLocal",
     "_list_extra_allowed_tools",

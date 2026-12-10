@@ -166,12 +166,17 @@ class TestZeroIoHandshake(unittest.TestCase):
                 cb_uri = "https://client.example/oauth/callback"
                 cid = store.register_client("LifecycleClient", [cb_uri])["client_id"]
 
-                # 1. Alias update invalidates cached alias immediately
+                # 1. Alias & max_profile updates invalidate cached grant metadata immediately
                 t1 = _mint_oauth_pair(store, cid, cb_uri)
                 info = store.resolve_access_token(t1["access_token"])
                 fid = info["family_id"]
                 store.set_grant_alias(fid, "MyDesktopSession")
                 self.assertEqual(store.resolve_access_token(t1["access_token"])["alias"], "MyDesktopSession")
+                # Warm cache then downgrade max_profile -> must immediately evict cached entry
+                self.assertEqual(store.resolve_access_token_fast(t1["access_token"])[0], True)
+                self.assertTrue(store.set_grant_max_profile(fid, "readonly"))
+                self.assertEqual(store.resolve_access_token_fast(t1["access_token"]), (False, None))
+                self.assertEqual(store.resolve_access_token(t1["access_token"])["max_profile"], "readonly")
 
                 # 2. Zero-grace OAuthStore refresh immediately invalidates cached old access token
                 zg_store = mcp_server.OAuthStore(Path(td) / "oauth_zg.db", secrets.token_hex(32), refresh_grace_sec=0.0)

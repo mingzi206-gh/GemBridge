@@ -541,14 +541,19 @@ class GatewayContext:
 
     def _metrics_flush_worker(self) -> None:
         try:
-            if not self._metrics_stop_event.wait(0.15):
+            if self._metrics_stop_event.wait(0.15):
                 with self.mcp_metrics_lock:
-                    if self._metrics_dirty and not self._metrics_closed:
-                        self._save_metrics_locked()
-                        self._metrics_dirty = False
-        finally:
+                    self._metrics_flushing = False
+                return
+            with self.mcp_metrics_lock:
+                if self._metrics_dirty and not self._metrics_closed:
+                    self._save_metrics_locked()
+                    self._metrics_dirty = False
+                self._metrics_flushing = False
+        except Exception:
             with self.mcp_metrics_lock:
                 self._metrics_flushing = False
+            raise
 
     def flush_mcp_metrics(self, *, stop: bool = False) -> None:
         if stop:

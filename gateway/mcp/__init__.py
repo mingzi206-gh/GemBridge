@@ -14,6 +14,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from ..oauth_server import (
+    PROFILE_RANK,
     RESERVED_ALIASES,
     OAuthStore,
     _preflight_handler,
@@ -208,6 +209,12 @@ class MCPServerRuntime:
         )
         eff_ro = bool(raw.get("read_only", self.read_only))
         eff_shell = False if eff_ro else bool(raw.get("allow_shell", self.allow_shell))
+        raw_sp = str(raw.get("security_profile") or "").strip().lower()
+        eff_sec_profile = (
+            raw_sp
+            if raw_sp in PROFILE_RANK
+            else ("readonly" if eff_ro else ("power" if eff_shell else "standard"))
+        )
         eff_desktop = False if eff_ro else bool(raw.get("allow_desktop_handoff", False))
         eff_clipboard_read = False if (eff_ro or not eff_desktop) else bool(raw.get("allow_clipboard_read", False))
         eff_paused = bool(raw.get("writes_paused", False))
@@ -226,6 +233,7 @@ class MCPServerRuntime:
             "allow_desktop_handoff": eff_desktop,
             "allow_clipboard_read": eff_clipboard_read,
             "read_only": eff_ro,
+            "security_profile": eff_sec_profile,
             "writes_paused": eff_paused,
             "allowed_tools": eff_allowed,
             "setup_required": eff_setup,
@@ -328,12 +336,36 @@ def build_mcp_and_oauth_routes(
     rt.bind_callbacks()
 
     async def handle_mcp_post(request: Request) -> Response:
+        if hasattr(request, "state"):
+            request.state.mcp_endpoint_path = "/mcp"
         return await _handle_mcp_post(rt, request)
 
     async def handle_mcp_get(request: Request) -> Response:
+        if hasattr(request, "state"):
+            request.state.mcp_endpoint_path = "/mcp"
         return await _handle_mcp_get(rt, request)
 
     async def handle_mcp_delete(request: Request) -> Response:
+        if hasattr(request, "state"):
+            request.state.mcp_endpoint_path = "/mcp"
+        return await _handle_mcp_delete(rt, request)
+
+    async def handle_mcp_ro_post(request: Request) -> Response:
+        if hasattr(request, "state"):
+            request.state.endpoint_profile_cap = "readonly"
+            request.state.mcp_endpoint_path = "/mcp/ro"
+        return await _handle_mcp_post(rt, request)
+
+    async def handle_mcp_ro_get(request: Request) -> Response:
+        if hasattr(request, "state"):
+            request.state.endpoint_profile_cap = "readonly"
+            request.state.mcp_endpoint_path = "/mcp/ro"
+        return await _handle_mcp_get(rt, request)
+
+    async def handle_mcp_ro_delete(request: Request) -> Response:
+        if hasattr(request, "state"):
+            request.state.endpoint_profile_cap = "readonly"
+            request.state.mcp_endpoint_path = "/mcp/ro"
         return await _handle_mcp_delete(rt, request)
 
     oauth_routes = build_oauth_routes(
@@ -365,5 +397,9 @@ def build_mcp_and_oauth_routes(
         Route("/mcp", handle_mcp_get, methods=["GET", "HEAD"]),
         Route("/mcp", handle_mcp_delete, methods=["DELETE"]),
         Route("/mcp", _preflight_handler("POST, GET, HEAD, DELETE, OPTIONS"), methods=["OPTIONS"]),
+        Route("/mcp/ro", handle_mcp_ro_post, methods=["POST"]),
+        Route("/mcp/ro", handle_mcp_ro_get, methods=["GET", "HEAD"]),
+        Route("/mcp/ro", handle_mcp_ro_delete, methods=["DELETE"]),
+        Route("/mcp/ro", _preflight_handler("POST, GET, HEAD, DELETE, OPTIONS"), methods=["OPTIONS"]),
     ]
     return [*oauth_routes, *mcp_routes]

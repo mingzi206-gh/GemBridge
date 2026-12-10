@@ -142,8 +142,8 @@ GemBridge 可以把你本机已装的 `stdio` MCP 服务统一聚合并通过同
 
 | 路径 | 职责 |
 | :--- | :--- |
-| `gateway/task_gateway.py` | 本地回环 ASGI 服务（`127.0.0.1:8787`）、REST `/v1/*`、`/jobs` 与线程安全 `RuntimeConfig` |
-| `gateway/mcp_server.py` | 原生 MCP Streamable HTTP（`/mcp`）、SSE 工具变更推送、OAuth 2.1 PKCE/DCR 与 2 分钟配对码 |
+| `gateway/task_gateway.py` 与 `gateway/routes/` | 本地回环 ASGI 服务（`127.0.0.1:8787`）、按领域拆分的 REST `/v1/*` 路由（`files`、`exec_jobs`、`state`、`extras`；`rest_routes.py` 兼容门面）、`/jobs` 与线程安全 `RuntimeConfig` |
+| `gateway/mcp/` 与 `gateway/oauth_server.py` | 原生 MCP Streamable HTTP（`/mcp`：`schemas`、`instructions`、`dispatch`、`transport`；`mcp_server.py` 兼容门面）、SSE 工具变更推送、OAuth 2.1 PKCE/DCR 与 2 分钟配对码 |
 | `gateway/mcp_hub.py` | 纯标准库 `stdio` MCP 聚合器、多客户端发现、一键预设、`direct`/`catalog` 分流与 48 KB 预算 |
 | `gateway/local_ui.py` 与 `ui_assets/` | 零构建依赖的纯本机控制面板（`/ui`），强制代理头 `404` 拦截、CSRF 与 nonce CSP |
 | `gateway/code_tools.py`、`office_ops.py`、`vision_bridge.py`、`runtime_extras.py` | 保留原换行符/BOM 且失败回滚的多文件补丁、可选加固版 `[office]` 读写、纯标准库视觉/系统 OCR 兜底、变更快照与持久后台进程池 |
@@ -152,6 +152,8 @@ GemBridge 可以把你本机已装的 `stdio` MCP 服务统一聚合并通过同
 | `gateway/session_sync.py` 与 `wt.py` | SQLite WAL 跨端会话同步（`ACTIVE_SESSIONS.md`）与防冲突 Git Worktree 管理 |
 | `native/rg_shim.c` | 可选 Windows C 防护层，截断超长 `rg --json` 行避免压缩文件导致 64 KiB 管道卡死 |
 
+完整子模块目录地图、CI 分层依赖约束与开发贡献规范见 [`CONTRIBUTING.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/CONTRIBUTING.md)。
+
 ## 安全说明
 
 完整的威胁模型、支持版本与漏洞私密披露流程见 [`SECURITY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md)。
@@ -159,6 +161,7 @@ GemBridge 可以把你本机已装的 `stdio` MCP 服务统一聚合并通过同
 - **信任边界**：请将 `TASK_GATEWAY_TOKEN` 视为对应权限档位下的本机开发访问凭据。不要提交 `gateway.env`，也不要把 Token 写进可复用的提示词或 Skill 文件；一旦疑似泄露，立即执行 `gembridge rotate-token` 并在 `/ui` 点击「吊销会话」。
 - **护栏而非多租户沙箱**：路径边界、敏感文件屏蔽、输出脱敏与变更快照用于防止本人可信会话中的误操作。若面对不可信仓库或不可信调用方，请部署在容器、虚拟机或低权限专用系统账户中。
 - **桌面与聚合扩展均需显式开启**：默认情况下网关仅操作已配置的工作区和挂载目录。本机桌面交接（`TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF`）、剪贴板读取（`TASK_GATEWAY_ALLOW_CLIPBOARD_READ`）、整盘根目录（`TASK_GATEWAY_ALLOW_BROAD_ROOTS`）以及本地 MCP 聚合服务默认全部关闭，须由你在本机主动开启或添加。
+- **只走内网**：不想把网关发布到公网时，可以关掉 Funnel，改用 `tailscale serve`，做法见 [只用 Tailscale 内网跑网关](docs/tailscale-only.md)。
 
 ## 本地自检
 

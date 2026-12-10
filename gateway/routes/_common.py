@@ -11,13 +11,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 import urllib.request
 
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from .. import config as cfg
 from .. import memory_store
 from ..context import GatewayContext
-from ..file_ops import _checkpoint_target_paths
-from ..security import audit_event
+from ..file_ops import (
+    _checkpoint_path_validator,
+    _checkpoint_sensitive_filter,
+    _checkpoint_target_paths,
+)
+from ..security import _check_write_allowed, _client_ip, audit_event
 from ..verify_and_compact import (
     MAX_COMPACT_OUTPUT_CHARS,
     run_inline_verify,
@@ -68,9 +73,29 @@ def _parse_bool_flag(raw: Any, default: bool = False) -> bool:
     return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
 
+def require_write_access(
+    ctx: GatewayContext,
+    request: Request,
+    *,
+    require_shell: bool = False,
+    endpoint: str = "",
+) -> JSONResponse | None:
+    """Enforce caller-effective profile (readonly / standard vs power) and writes_paused on REST routes."""
+    return _check_write_allowed(
+        ctx,
+        _client_ip(ctx, request),
+        request.method,
+        endpoint or request.url.path,
+        request=request,
+        require_shell=require_shell,
+    )
+
+
 def _prevalidate_patch_verify(
     ctx: GatewayContext,
     body: dict[str, Any],
+    *,
+    effective_profile: str | None = None,
 ) -> tuple[dict[str, Any] | None, bool, bool, int]:
     raw_verify = body.get("verify")
     if raw_verify is None or (isinstance(raw_verify, str) and not raw_verify.strip()):
@@ -80,7 +105,13 @@ def _prevalidate_patch_verify(
     rollback_on_fail = _parse_bool_flag(body.get("rollback_on_fail"), False)
     compact_flag = _parse_bool_flag(body.get("compact"), True)
     max_v_chars = max(300, min(16000, int(body.get("max_verify_chars", MAX_COMPACT_OUTPUT_CHARS) or MAX_COMPACT_OUTPUT_CHARS)))
-    spec = validate_verify_spec(ctx, raw_verify, verify_cwd=v_cwd, verify_timeout_sec=v_timeout)
+    spec = validate_verify_spec(
+        ctx,
+        raw_verify,
+        verify_cwd=v_cwd,
+        verify_timeout_sec=v_timeout,
+        effective_profile=effective_profile,
+    )
     return spec, rollback_on_fail, compact_flag, max_v_chars
 
 
@@ -163,6 +194,7 @@ async def _finalize_patch_with_verify(
     *,
     post_hashes: dict[Path, str] | None = None,
     caller: CallerIdentity | None = None,
+    effective_profile: str | None = None,
 ) -> JSONResponse:
     if resp.status_code >= 400:
         return resp
@@ -222,6 +254,14 @@ async def _finalize_patch_with_verify(
     rollback_error = ""
     if rollback_on_fail and cp_id:
         def _guarded_restore() -> tuple[bool, str]:
+            restore_validator = (
+                (
+                    lambda target: _checkpoint_path_validator(ctx, target, effective_profile=effective_profile)
+                    and not _checkpoint_sensitive_filter(ctx, target, effective_profile=effective_profile)
+                )
+                if effective_profile is not None
+                else None
+            )
             if post_hashes:
                 lock_targets = list(post_hashes.keys())
                 with ctx.acquire_path_locks(lock_targets):
@@ -234,14 +274,14 @@ async def _finalize_patch_with_verify(
                             return False, "concurrent_modification"
                         if cur_hex != expected_hex:
                             return False, "concurrent_modification"
-                    ctx.checkpoints.restore_checkpoint(str(cp_id))
+                    ctx.checkpoints.restore_checkpoint(str(cp_id), path_validator=restore_validator)
                     return True, ""
             targets = _checkpoint_target_paths(ctx, str(cp_id))
             if targets:
                 with ctx.acquire_path_locks(targets):
-                    ctx.checkpoints.restore_checkpoint(str(cp_id))
+                    ctx.checkpoints.restore_checkpoint(str(cp_id), path_validator=restore_validator)
             else:
-                ctx.checkpoints.restore_checkpoint(str(cp_id))
+                ctx.checkpoints.restore_checkpoint(str(cp_id), path_validator=restore_validator)
             return True, ""
 
         try:

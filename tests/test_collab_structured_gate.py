@@ -61,6 +61,43 @@ class TestCollabStructuredGate(unittest.TestCase):
         items = self.store.read_posts(kind="done")["items"]
         self.assertEqual(items[-1]["structured"], DONE)
 
+    def test_done_report_optional_workspace_relative_path(self) -> None:
+        res = self._post(
+            body="shipped",
+            kind="done",
+            structured={**DONE, "report": "./reports/mission-1/REPORT-agent-a-2026-12-10.md"},
+            require_structured=True,
+        )
+        self.assertEqual(
+            res["post"]["structured"]["report"],
+            "reports/mission-1/REPORT-agent-a-2026-12-10.md",
+        )
+        res = self._post(
+            body="shipped",
+            kind="done",
+            structured={**DONE, "report": ".//reports//mission-1/REPORT-agent-a-2026-12-10.md"},
+            require_structured=True,
+        )
+        self.assertEqual(
+            res["post"]["structured"]["report"],
+            "reports/mission-1/REPORT-agent-a-2026-12-10.md",
+        )
+        for bad in (
+            "/etc/passwd",
+            "../secret.md",
+            "reports/../../secret.md",
+            "https://example.com/r.md",
+            "./https://example.com/r.md",
+            "C:/tmp/r.md",
+            "./C:/tmp/r.md",
+            "./",
+            "  ",
+        ):
+            with self.assertRaisesRegex(ValueError, "report"):
+                self._post(body="shipped", kind="done", structured={**DONE, "report": bad})
+        with self.assertRaisesRegex(ValueError, "unknown.*report"):
+            self._post(body="stuck", kind="blocked", structured={**BLOCKED, "report": "reports/x.md"})
+
     def test_require_structured_rejects_missing_object(self) -> None:
         with self.assertRaisesRegex(ValueError, "blocked_by"):
             self._post(body="stuck", kind="blocked", require_structured=True)

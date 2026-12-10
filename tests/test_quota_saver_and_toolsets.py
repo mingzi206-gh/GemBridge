@@ -115,6 +115,25 @@ class TestQuotaSaverAndToolsets(unittest.TestCase):
         for ts, info in costs.items():
             self.assertGreater(info["est_tokens"], 0, ts)
 
+        # Per-tool quota ledger: priciest schemas first, capped, deterministic.
+        ledger = mcp_server.get_tool_schema_costs(core_power_24, limit=3)
+        self.assertEqual(len(ledger), 3)
+        self.assertEqual(
+            [r["chars"] for r in ledger],
+            sorted((r["chars"] for r in ledger), reverse=True),
+        )
+        full_ledger = mcp_server.get_tool_schema_costs(core_power_24, limit=0)
+        self.assertEqual(len(full_ledger), len(core_power_24))
+        self.assertEqual(ledger, full_ledger[:3])
+        for row in full_ledger:
+            self.assertGreater(row["est_tokens"], 0, row)
+            self.assertIn("toolset", row)
+        # Malformed entries are skipped, never crash the ledger.
+        self.assertEqual(
+            mcp_server.get_tool_schema_costs([{}, {"name": "  "}, "nope"]),  # type: ignore[list-item]
+            [],
+        )
+
     def test_02_toolsets_hot_reload_enforcement_memory_sync_and_checkpoint_safety(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gb_ts_") as td:
             root = Path(td).resolve()
@@ -147,6 +166,9 @@ class TestQuotaSaverAndToolsets(unittest.TestCase):
                     self.assertFalse(ov["auto_compact_large_outputs"])
                     tb_full = ov["token_budget"]
                     self.assertGreater(tb_full["schema_est_tokens"], 0)
+                    self.assertTrue(tb_full["top_schema_tools"])
+                    self.assertLessEqual(len(tb_full["top_schema_tools"]), 8)
+                    self.assertGreater(tb_full["top_schema_tools"][0]["est_tokens"], 0)
                     self.assertEqual(tb_full["native_tools_count"], tb_full["full_native_tools_count"])
 
                     # 2. Switch to Solo Lite via /_local/api/config -> hides optional toolsets & syncs builtin_memory_enabled
@@ -700,6 +722,50 @@ class TestQuotaSaverAndToolsets(unittest.TestCase):
         self.assertIn("hubCatalogRec", i18n)
         self.assertIn("hdModeAuto", i18n)
         self.assertIn("directTools > 10 || hubTok > 2500", app_js)
+
+    def test_06_files_read_known_etag_conditional_receipt(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gb_etag_") as td:
+            root = Path(td).resolve(); ws = root / "ws"; home = root / "home"
+            ws.mkdir(); home.mkdir()
+            (ws / "mod.py").write_text("HEADER = 1\n\ndef alpha():\n    return 'alpha'\n\nFOOTER = 2\n", encoding="utf-8")
+            tok = "tok_" + secrets.token_hex(24)
+            app = task_gateway.create_app(home_dir=home, env_overrides={"TASK_GATEWAY_TOKEN": tok, "TASK_GATEWAY_WORKSPACE_ROOT": str(ws), "TASK_GATEWAY_SECURITY_PROFILE": "power"})
+            try:
+                async def _call(args: dict[str, Any]) -> dict[str, Any]:
+                    st, d = await _asgi_request(app, "POST", "/mcp", payload={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "files_read", "arguments": args}}, token=tok)
+                    self.assertEqual(st, 200, d)
+                    return d["result"]
+                async def _run() -> None:
+                    first = (await _call({"path": "mod.py", "start_line": 3, "end_line": 4}))["structuredContent"]
+                    self.assertIn("def alpha", first["content"]); self.assertEqual(len(first["etag"]), 16)
+                    hit = (await _call({"path": "mod.py", "start_line": 3, "end_line": 4, "known_etag": first["etag"]}))["structuredContent"]
+                    self.assertTrue(hit["unchanged"]); self.assertNotIn("content", hit)
+                    self.assertEqual(hit["saved_chars"], len(first["content"]))
+                    # Append outside slice: still hits, metadata is fresh.
+                    with (ws / "mod.py").open("a", encoding="utf-8") as fh: fh.write("EXTRA = 3\n")
+                    hit2 = (await _call({"path": "mod.py", "start_line": 3, "end_line": 4, "known_etag": first["etag"]}))["structuredContent"]
+                    self.assertTrue(hit2["unchanged"]); self.assertEqual(hit2["total_lines"], first["total_lines"] + 1)
+                    # Formatting change and malformed etag miss safely with full content.
+                    miss = (await _call({"path": "mod.py", "start_line": 3, "end_line": 4, "line_numbers": True, "known_etag": first["etag"]}))["structuredContent"]
+                    self.assertIn("L3: def alpha", miss["content"]); self.assertNotEqual(miss["etag"], first["etag"])
+                    bad = (await _call({"path": "mod.py", "start_line": 3, "end_line": 4, "known_etag": "not-hex!!"}))["structuredContent"]
+                    self.assertIn("def alpha", bad["content"])
+                    # Edit inside slice misses with new etag.
+                    (ws / "mod.py").write_text("HEADER = 1\n\ndef alpha():\n    return 'beta'\n\nFOOTER = 2\nEXTRA = 3\n", encoding="utf-8")
+                    changed = (await _call({"path": "mod.py", "start_line": 3, "end_line": 4, "known_etag": first["etag"]}))["structuredContent"]
+                    self.assertIn("beta", changed["content"]); self.assertNotEqual(changed["etag"], first["etag"])
+                    # Symbol hit keeps disjoint savings fields.
+                    sym = (await _call({"path": "mod.py", "symbol": "alpha"}))["structuredContent"]
+                    sym_hit = (await _call({"path": "mod.py", "symbol": "alpha", "known_etag": sym["etag"]}))["structuredContent"]
+                    self.assertTrue(sym_hit["unchanged"]); self.assertNotIn("content", sym_hit)
+                    self.assertLessEqual(sym_hit.get("symbol_saved_chars", 0) + sym_hit["saved_chars"], len((ws / "mod.py").read_bytes().decode("utf-8")))
+                    # Guards first: deleted file errors, never a receipt.
+                    (ws / "mod.py").unlink()
+                    gone = await _call({"path": "mod.py", "known_etag": sym["etag"]})
+                    self.assertTrue(gone["isError"])
+                asyncio.run(_run())
+            finally:
+                _close_app_ctx(app)
 
 
 if __name__ == "__main__":

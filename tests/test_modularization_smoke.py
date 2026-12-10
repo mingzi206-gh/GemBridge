@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import asyncio
+import fnmatch
 import json
 import secrets
 import subprocess
@@ -132,10 +134,43 @@ class TestModularizationSmoke(unittest.TestCase):
 
     def test_03_pyproject_packages_include_subpackages(self) -> None:
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        packages = pyproject["tool"]["setuptools"]["packages"]
-        self.assertIn("gateway", packages)
-        self.assertIn("gateway.routes", packages)
-        self.assertIn("gateway.mcp", packages)
+        setuptools_cfg = pyproject["tool"]["setuptools"]
+        disk_packages = sorted(
+            ".".join(p.parent.relative_to(REPO_ROOT).parts)
+            for p in (REPO_ROOT / "gateway").rglob("__init__.py")
+        )
+        self.assertIn("gateway", disk_packages)
+        self.assertIn("gateway.routes", disk_packages)
+        self.assertIn("gateway.mcp", disk_packages)
+
+        find_cfg = setuptools_cfg.get("packages", {}).get("find")
+        if isinstance(find_cfg, dict):
+            includes = list(find_cfg.get("include") or ["*"])
+            excludes = list(find_cfg.get("exclude") or [])
+            for pkg in disk_packages:
+                matched = any(fnmatch.fnmatchcase(pkg, pat) for pat in includes)
+                excluded = any(fnmatch.fnmatchcase(pkg, pat) for pat in excludes)
+                self.assertTrue(
+                    matched and not excluded,
+                    f"pyproject.toml [tool.setuptools.packages.find] does not include {pkg!r}",
+                )
+            self.assertFalse(
+                any(fnmatch.fnmatchcase("tests", pat) for pat in includes),
+                "pyproject.toml [tool.setuptools.packages.find] must not package tests/",
+            )
+            try:
+                from setuptools import find_packages
+            except ImportError:
+                find_packages = None
+            if find_packages is not None:
+                discovered = set(find_packages(where=str(REPO_ROOT), include=includes, exclude=excludes))
+                for pkg in disk_packages:
+                    self.assertIn(pkg, discovered)
+                self.assertNotIn("tests", discovered)
+        else:
+            packages = setuptools_cfg["packages"]
+            for pkg in disk_packages:
+                self.assertIn(pkg, packages)
 
     def test_04_route_counts_and_multi_app_state_isolation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gb_mod_iso_") as td:
@@ -243,6 +278,86 @@ class TestModularizationSmoke(unittest.TestCase):
                     if ctx.collab is not None:
                         ctx.collab.close()
                     ctx.close_loggers()
+
+    def test_05_ast_layer_import_boundaries(self) -> None:
+        def _collect_imports(py_path: Path) -> set[str]:
+            rel = py_path.relative_to(REPO_ROOT).with_suffix("")
+            pkg_parts = rel.parts[:-1]
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            targets: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        targets.add(alias.name)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level > 0:
+                        up = node.level - 1
+                        if up > len(pkg_parts):
+                            continue
+                        base_parts = pkg_parts[: len(pkg_parts) - up] if up > 0 else pkg_parts
+                        if node.module:
+                            base = ".".join((*base_parts, node.module))
+                            targets.add(base)
+                            for alias in node.names:
+                                if alias.name != "*":
+                                    targets.add(f"{base}.{alias.name}")
+                        else:
+                            for alias in node.names:
+                                if alias.name != "*":
+                                    targets.add(".".join((*base_parts, alias.name)))
+                    elif node.module:
+                        targets.add(node.module)
+                        for alias in node.names:
+                            if alias.name != "*":
+                                targets.add(f"{node.module}.{alias.name}")
+            return targets
+
+        def _assert_no_forbidden(py_path: Path, forbidden: tuple[str, ...]) -> None:
+            imports = _collect_imports(py_path)
+            violations = sorted(
+                imp
+                for imp in imports
+                if any(imp == prefix or imp.startswith(prefix + ".") for prefix in forbidden)
+            )
+            self.assertEqual(
+                violations,
+                [],
+                f"{py_path.relative_to(REPO_ROOT).as_posix()} violates import boundary: {violations}",
+            )
+
+        # 1. gateway/mcp/* never imports gateway.context, gateway.routes, or gateway.rest_routes
+        mcp_dir = REPO_ROOT / "gateway" / "mcp"
+        mcp_global_forbidden = ("gateway.context", "gateway.routes", "gateway.rest_routes")
+        for py_path in sorted(mcp_dir.glob("*.py")):
+            _assert_no_forbidden(py_path, mcp_global_forbidden)
+
+        # 2. gateway/mcp internal layering: schemas -> instructions -> dispatch -> transport -> __init__
+        _assert_no_forbidden(
+            mcp_dir / "schemas.py",
+            ("gateway.mcp.instructions", "gateway.mcp.dispatch", "gateway.mcp.transport"),
+        )
+        _assert_no_forbidden(
+            mcp_dir / "instructions.py",
+            ("gateway.mcp.dispatch", "gateway.mcp.transport"),
+        )
+        _assert_no_forbidden(
+            mcp_dir / "dispatch.py",
+            ("gateway.mcp.transport",),
+        )
+
+        # 3. gateway/routes domain modules never import sibling domain modules laterally
+        routes_dir = REPO_ROOT / "gateway" / "routes"
+        domain_files = sorted(
+            p for p in routes_dir.glob("*.py") if p.stem not in ("__init__", "_common")
+        )
+        self.assertGreaterEqual(len(domain_files), 4)
+        for py_path in domain_files:
+            siblings = tuple(
+                f"gateway.routes.{other.stem}"
+                for other in domain_files
+                if other != py_path
+            )
+            _assert_no_forbidden(py_path, siblings)
 
 
 if __name__ == "__main__":

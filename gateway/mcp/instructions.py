@@ -29,10 +29,24 @@ def _seg_priority(seg: str, idx: int) -> int:
     return 3
 
 
-def build_initialize_instructions(rt: MCPServerRuntime, st: dict[str, Any]) -> str:
+def build_initialize_instructions(
+    rt: MCPServerRuntime,
+    st: dict[str, Any],
+    *,
+    effective_profile: str | None = None,
+    endpoint_path: str = "/mcp",
+) -> str:
     eff_ws = st["workspace_root"]
-    eff_ro = bool(st["read_only"])
-    eff_shell = bool(st["allow_shell"]) and not eff_ro
+    if effective_profile is not None:
+        prof = effective_profile.strip().lower() if isinstance(effective_profile, str) else "readonly"
+        if prof not in ("readonly", "standard", "power"):
+            prof = "readonly"
+        eff_ro = prof == "readonly"
+        eff_shell = (prof == "power") and bool(st["allow_shell"])
+    else:
+        eff_ro = bool(st["read_only"])
+        eff_shell = bool(st["allow_shell"]) and not eff_ro
+        prof = "readonly" if eff_ro else ("power" if eff_shell else "standard")
     eff_desktop = bool(st.get("allow_desktop_handoff", False)) and not eff_ro
     eff_builtin_memory = bool(st.get("builtin_memory_enabled", True))
     eff_disabled_toolsets = normalize_disabled_toolsets(st.get("disabled_toolsets"))
@@ -172,7 +186,10 @@ def build_initialize_instructions(rt: MCPServerRuntime, st: dict[str, Any]) -> s
                 "if the user asks to continue prior work, call collab_board(action='resume') first."
             )
     if eff_ro:
-        parts.append("READ-ONLY mode (writes/shell disabled).")
+        if endpoint_path == "/mcp/ro":
+            parts.append("READ-ONLY mode via /mcp/ro (writes/shell disabled).")
+        else:
+            parts.append("READ-ONLY mode (writes/shell disabled).")
     else:
         parts.append(
             "Edit with files_patch(verify='...', rollback_on_fail=true) / files_write / files_move / files_delete; "

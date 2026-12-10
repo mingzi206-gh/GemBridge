@@ -30,9 +30,11 @@ from .context import (
     validate_extra_path_entries,
 )
 from .security import (
+    ALWAYS_WRITE_PROTECTED_ROOT_FILES,
     DENIED_DIR_NAMES,
     DENIED_NAME_GLOBS,
     SECRET_CONFIG_GLOBS,
+    WRITE_PROTECTED_ROOT_FILES,
     GatewayPermissionError,
     _active_write_protected_root_files,
     _get_mount_mode,
@@ -301,6 +303,8 @@ def extract_wt_merge_repo_from_argv(argv: list[str]) -> Path | None:
 
 
 def _is_tool_call_readonly(tool: str, args: list[str]) -> bool:
+    if not isinstance(tool, str) or not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        return False
     if tool == "rg":
         return True
     if tool == "session_sync":
@@ -322,7 +326,7 @@ def _is_tool_call_readonly(tool: str, args: list[str]) -> bool:
         if idx >= len(args):
             return False
         sub = args[idx]
-        if sub not in ("status", "diff", "log", "show", "rev-parse", "ls-files", "branch", "blame", "grep", "reflog"):
+        if sub not in GIT_READONLY_SUBCOMMANDS:
             return False
         if sub == "reflog":
             for tok in args[idx + 1 :]:
@@ -330,18 +334,23 @@ def _is_tool_call_readonly(tool: str, args: list[str]) -> bool:
                     break
                 if tok.startswith("-"):
                     continue
-                if tok.lower() in ("expire", "delete"):
+                if tok.lower() in ("expire", "delete", "drop"):
                     return False
                 break
         if sub == "branch":
             mutating_branch_flags = {
-                "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy",
-                "--set-upstream-to", "--unset-upstream",
+                "-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u",
+                "--delete", "--move", "--copy", "--force",
+                "--set-upstream", "--set-upstream-to", "--unset-upstream",
+                "--edit-description", "--create-reflog", "--track", "--no-track",
             }
             for tok in args[idx + 1 :]:
                 low = tok.lower()
                 if tok in mutating_branch_flags or any(low.startswith(f + "=") for f in mutating_branch_flags):
                     return False
+                if tok.startswith("-") and not tok.startswith("--"):
+                    if any(ch in tok[1:] for ch in ("d", "D", "m", "M", "c", "C", "f", "u")):
+                        return False
                 if not tok.startswith("-"):
                     return False
         return True
@@ -376,6 +385,10 @@ def _is_pure_sleep_command(command: str) -> bool:
     return any(pat.fullmatch(s) for pat in _PURE_SLEEP_PATTERNS)
 
 
+GIT_READONLY_SUBCOMMANDS = frozenset({
+    "status", "diff", "log", "show", "rev-parse", "ls-files",
+    "branch", "blame", "grep", "reflog",
+})
 GIT_ALLOWED_SUBCOMMANDS = {
     "status", "diff", "log", "show", "branch", "rev-parse", "ls-files",
     "blame", "grep", "reflog",
@@ -564,6 +577,18 @@ def _is_inside_workspace_git_repo(
         cur = cur.parent
 
 
+def _effective_write_protected_root_files(
+    ctx: GatewayContext,
+    *,
+    effective_profile: str | None = None,
+) -> set[str]:
+    if effective_profile is None:
+        return _active_write_protected_root_files(ctx)
+    if effective_profile.strip().lower() == "power":
+        return set(ALWAYS_WRITE_PROTECTED_ROOT_FILES)
+    return set(WRITE_PROTECTED_ROOT_FILES)
+
+
 def _validate_git_path_arg(
     ctx: GatewayContext,
     arg: str,
@@ -572,6 +597,7 @@ def _validate_git_path_arg(
     for_write: bool = False,
     allow_rev_colon: bool = True,
     base_root: Path | None = None,
+    effective_profile: str | None = None,
 ) -> None:
     s = arg.strip()
     if not s:
@@ -596,12 +622,23 @@ def _validate_git_path_arg(
             f"git path traversal not allowed: {arg}",
             hint="Keep git path arguments within WORKSPACE_ROOT without '..' traversal.",
         )
+    protected_root = (
+        _effective_write_protected_root_files(ctx, effective_profile=effective_profile)
+        if for_write and effective_profile is not None
+        else None
+    )
     if allow_rev_colon and ":" in s:
         if s.startswith(":("):
             inner = s.split(")", 1)[1] if ")" in s else ""
             if inner:
                 _validate_git_path_arg(
-                    ctx, inner, effective_cwd, for_write=for_write, allow_rev_colon=False, base_root=base_root
+                    ctx,
+                    inner,
+                    effective_cwd,
+                    for_write=for_write,
+                    allow_rev_colon=False,
+                    base_root=base_root,
+                    effective_profile=effective_profile,
                 )
             return
         _, path_part = s.split(":", 1)
@@ -611,20 +648,49 @@ def _validate_git_path_arg(
                     f"git revision pathspec not allowed: {arg}",
                     hint="Keep git revision pathspecs relative and inside WORKSPACE_ROOT.",
                 )
-            _resolve_relative_to_cwd(ctx, path_part, effective_cwd, for_write=for_write, must_exist=False)
+            _, disp_rel = _resolve_relative_to_cwd(
+                ctx, path_part, effective_cwd, for_write=for_write, must_exist=False, effective_profile=effective_profile
+            )
+            if protected_root is not None and not disp_rel.startswith("@") and disp_rel.lower() in protected_root:
+                raise GatewayPermissionError(
+                    f"Write protected governance file: {arg}",
+                    hint="Root AGENTS.md and CLAUDE.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
+                )
         return
     if allow_rev_colon and "/" not in s and "\\" not in s and ":" not in s and (s.endswith("...") or s.endswith("..")):
         ref_base = s.rstrip(".")
         if ref_base and not _is_sensitive_path(ctx, effective_cwd / ref_base, ref_base, base_root=base_root):
             return
-    _resolve_relative_to_cwd(ctx, s, effective_cwd, for_write=for_write, must_exist=False)
+    _, disp_rel = _resolve_relative_to_cwd(
+        ctx, s, effective_cwd, for_write=for_write, must_exist=False, effective_profile=effective_profile
+    )
+    if protected_root is not None and not disp_rel.startswith("@") and disp_rel.lower() in protected_root:
+        raise GatewayPermissionError(
+            f"Write protected governance file: {arg}",
+            hint="Root AGENTS.md and CLAUDE.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
+        )
 
 
-def _active_git_allowed_subcommands(ctx: GatewayContext) -> set[str]:
-    allowed = set(GIT_ALLOWED_SUBCOMMANDS)
-    if ctx.runtime.get_security_profile() == "power":
+def _active_git_allowed_subcommands(
+    ctx: GatewayContext,
+    *,
+    effective_profile: str | None = None,
+) -> set[str]:
+    prof = (
+        effective_profile
+        if effective_profile is not None
+        else ctx.runtime.get_security_profile()
+    ).strip().lower()
+    if prof == "readonly":
+        return set(GIT_READONLY_SUBCOMMANDS)
+    if prof == "power":
+        allowed = set(GIT_ALLOWED_SUBCOMMANDS)
         allowed.add("push")
-    return allowed
+        return allowed
+    if prof == "standard":
+        return set(GIT_ALLOWED_SUBCOMMANDS)
+    # Fail closed on unknown/corrupt profile values
+    return set(GIT_READONLY_SUBCOMMANDS)
 
 
 def _is_git_ref_protected_branch(ref: str) -> bool:
@@ -643,6 +709,7 @@ def _build_git_argv(
     *,
     base_root: Path | None = None,
     root_prefix: str = "",
+    effective_profile: str | None = None,
 ) -> tuple[list[str], Path, Path]:
     effective_cwd = cwd_resolved
     active_root = base_root if base_root is not None else ctx.get_workspace_root()
@@ -684,7 +751,7 @@ def _build_git_argv(
         )
 
     rest = args[idx:]
-    allowed_subs = _active_git_allowed_subcommands(ctx)
+    allowed_subs = _active_git_allowed_subcommands(ctx, effective_profile=effective_profile)
     if not rest or rest[0] not in allowed_subs:
         raise GatewayPermissionError(
             f"git subcommand not allowed: {rest[0] if rest else '(missing)'}",
@@ -693,6 +760,17 @@ def _build_git_argv(
 
     subcmd = rest[0]
     sub_args = rest[1:]
+
+    eff_prof_norm = (
+        effective_profile
+        if effective_profile is not None
+        else ctx.runtime.get_security_profile()
+    ).strip().lower()
+    if eff_prof_norm not in ("standard", "power") and not _is_tool_call_readonly("git", rest):
+        raise GatewayPermissionError(
+            f"Mutating git '{subcmd}' is blocked in read-only mode",
+            hint="Only strictly read-only git inspection commands are allowed in Read-Only mode.",
+        )
 
     # Enforce :ro mount on mutating git subcommands (including after -C navigation)
     if active_prefix and _get_mount_mode(ctx, active_prefix) == "ro" and not _is_tool_call_readonly("git", rest):
@@ -880,10 +958,18 @@ def _build_git_argv(
 
     elif subcmd in ("mv", "rm"):
         for p_arg in (*non_flag_args, *post_dashdash_args):
-            _validate_git_path_arg(ctx, p_arg, effective_cwd, for_write=True, allow_rev_colon=False, base_root=active_root)
+            _validate_git_path_arg(
+                ctx,
+                p_arg,
+                effective_cwd,
+                for_write=True,
+                allow_rev_colon=False,
+                base_root=active_root,
+                effective_profile=effective_profile,
+            )
 
     elif subcmd in ("checkout", "restore"):
-        protected_names = _active_write_protected_root_files(ctx)
+        protected_names = _effective_write_protected_root_files(ctx, effective_profile=effective_profile)
         root_protected_present = (
             not active_prefix
             and effective_cwd == active_root
@@ -895,7 +981,15 @@ def _build_git_argv(
                     f"git {subcmd} '.' at workspace root could overwrite write-protected governance files",
                     hint="Specify explicit file/directory paths or run inside a project subdirectory.",
                 )
-            _validate_git_path_arg(ctx, p_arg, effective_cwd, for_write=True, allow_rev_colon=False, base_root=active_root)
+            _validate_git_path_arg(
+                ctx,
+                p_arg,
+                effective_cwd,
+                for_write=True,
+                allow_rev_colon=False,
+                base_root=active_root,
+                effective_profile=effective_profile,
+            )
         for p_arg in non_flag_args:
             if p_arg in (".", "./") and root_protected_present:
                 raise GatewayPermissionError(
@@ -908,7 +1002,15 @@ def _build_git_argv(
                 or ".." in p_arg.replace("\\", "/").split("/")
                 or (effective_cwd / p_arg).exists()
             ):
-                _validate_git_path_arg(ctx, p_arg, effective_cwd, for_write=True, allow_rev_colon=False, base_root=active_root)
+                _validate_git_path_arg(
+                    ctx,
+                    p_arg,
+                    effective_cwd,
+                    for_write=True,
+                    allow_rev_colon=False,
+                    base_root=active_root,
+                    effective_profile=effective_profile,
+                )
 
     elif subcmd == "add":
         for p_arg in (*non_flag_args, *post_dashdash_args):
@@ -1136,7 +1238,14 @@ def filter_rg_sensitive_output(ctx: GatewayContext, cwd_resolved: Path, stdout_t
     return "".join(kept)
 
 
-def _build_pytest_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path, py_exe: str) -> list[str]:
+def _build_pytest_argv(
+    ctx: GatewayContext,
+    args: list[str],
+    cwd_resolved: Path,
+    py_exe: str,
+    *,
+    effective_profile: str | None = None,
+) -> list[str]:
     forbidden_long = (
         "--override-ini",
         "--basetemp",
@@ -1213,12 +1322,16 @@ def _build_pytest_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path,
             if low == fl:
                 if idx + 1 >= len(args):
                     raise ValueError(f"pytest flag {a} requires a path")
-                _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w)
+                _resolve_relative_to_cwd(
+                    ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                )
                 idx += 2
                 matched_jailed = True
                 break
             if low.startswith(fl + "="):
-                _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w)
+                _resolve_relative_to_cwd(
+                    ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                )
                 idx += 1
                 matched_jailed = True
                 break
@@ -1242,7 +1355,9 @@ def _build_pytest_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path,
             if ":" in cov_val:
                 cov_target = cov_val.split(":", 1)[1].strip()
                 if cov_target:
-                    _resolve_relative_to_cwd(ctx, cov_target, cwd_resolved, for_write=True, must_exist=False)
+                    _resolve_relative_to_cwd(
+                        ctx, cov_target, cwd_resolved, for_write=True, must_exist=False, effective_profile=effective_profile
+                    )
             idx += step_cov
             continue
 
@@ -1261,7 +1376,14 @@ def _build_pytest_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path,
     return [py_exe, "-m", "pytest", *args]
 
 
-def _build_python_check_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path, py_exe: str) -> list[str]:
+def _build_python_check_argv(
+    ctx: GatewayContext,
+    args: list[str],
+    cwd_resolved: Path,
+    py_exe: str,
+    *,
+    effective_profile: str | None = None,
+) -> list[str]:
     if not args or args[0] not in ("py_compile", "unittest", "ruff", "mypy"):
         raise GatewayPermissionError(
             "python_check requires args[0] in {'py_compile', 'unittest', 'ruff', 'mypy'}",
@@ -1306,12 +1428,16 @@ def _build_python_check_argv(ctx: GatewayContext, args: list[str], cwd_resolved:
                 if low == fl:
                     if idx + 1 >= len(args):
                         raise ValueError(f"ruff flag {a} requires a path")
-                    _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w)
+                    _resolve_relative_to_cwd(
+                        ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                    )
                     idx += 2
                     matched_j = True
                     break
                 if low.startswith(fl + "="):
-                    _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w)
+                    _resolve_relative_to_cwd(
+                        ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                    )
                     idx += 1
                     matched_j = True
                     break
@@ -1326,7 +1452,9 @@ def _build_python_check_argv(ctx: GatewayContext, args: list[str], cwd_resolved:
             if idx == 1 and a in ("check", "format", "rule", "linter", "version"):
                 idx += 1
                 continue
-            _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=ruff_mutating, must_exist=False)
+            _resolve_relative_to_cwd(
+                ctx, a, cwd_resolved, for_write=ruff_mutating, must_exist=False, effective_profile=effective_profile
+            )
             idx += 1
         ruff_bin = cfg.find_executable_safe(("ruff.exe", "ruff") if os.name == "nt" else ("ruff",), exclude_dirs=(ws,))
         return [ruff_bin, *args[1:]] if ruff_bin else [py_exe, "-m", "ruff", *args[1:]]
@@ -1358,12 +1486,16 @@ def _build_python_check_argv(ctx: GatewayContext, args: list[str], cwd_resolved:
                 if low == fl:
                     if idx + 1 >= len(args):
                         raise ValueError(f"mypy flag {a} requires a path")
-                    _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w)
+                    _resolve_relative_to_cwd(
+                        ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                    )
                     idx += 2
                     matched_j = True
                     break
                 if low.startswith(fl + "="):
-                    _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w)
+                    _resolve_relative_to_cwd(
+                        ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                    )
                     idx += 1
                     matched_j = True
                     break
@@ -1437,7 +1569,14 @@ def _read_package_json_scripts(cwd_resolved: Path) -> set[str]:
         return set()
 
 
-def _build_npm_bun_argv(ctx: GatewayContext, tool: str, args: list[str], cwd_resolved: Path) -> list[str]:
+def _build_npm_bun_argv(
+    ctx: GatewayContext,
+    tool: str,
+    args: list[str],
+    cwd_resolved: Path,
+    *,
+    effective_profile: str | None = None,
+) -> list[str]:
     ws = ctx.get_workspace_root()
     script = args[0] if args else "test"
     extra = args[1:] if args else []
@@ -1526,12 +1665,16 @@ def _build_npm_bun_argv(ctx: GatewayContext, tool: str, args: list[str], cwd_res
             if low == fl:
                 if idx + 1 >= len(extra):
                     raise ValueError(f"bun flag {a} requires a path")
-                _resolve_relative_to_cwd(ctx, extra[idx + 1], cwd_resolved, for_write=True, must_exist=False)
+                _resolve_relative_to_cwd(
+                    ctx, extra[idx + 1], cwd_resolved, for_write=True, must_exist=False, effective_profile=effective_profile
+                )
                 idx += 2
                 matched_w = True
                 break
             if low.startswith(fl + "="):
-                _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=True, must_exist=False)
+                _resolve_relative_to_cwd(
+                    ctx, a.split("=", 1)[1], cwd_resolved, for_write=True, must_exist=False, effective_profile=effective_profile
+                )
                 idx += 1
                 matched_w = True
                 break
@@ -1556,7 +1699,13 @@ def _build_npm_bun_argv(ctx: GatewayContext, tool: str, args: list[str], cwd_res
     return [bun_bin, "run", script, *extra] if script != "test" else [bun_bin, "test", *extra]
 
 
-def _build_go_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> list[str]:
+def _build_go_argv(
+    ctx: GatewayContext,
+    args: list[str],
+    cwd_resolved: Path,
+    *,
+    effective_profile: str | None = None,
+) -> list[str]:
     if not args or args[0] not in ("test", "vet", "build"):
         raise GatewayPermissionError(
             "go_test requires args[0] in {'test', 'vet', 'build'}",
@@ -1623,12 +1772,16 @@ def _build_go_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> 
                 )
             if name in jailed_write:
                 if has_eq:
-                    _resolve_relative_to_cwd(ctx, norm.split("=", 1)[1], cwd_resolved, for_write=True, must_exist=False)
+                    _resolve_relative_to_cwd(
+                        ctx, norm.split("=", 1)[1], cwd_resolved, for_write=True, must_exist=False, effective_profile=effective_profile
+                    )
                     idx += 1
                 else:
                     if idx + 1 >= len(args):
                         raise ValueError(f"go flag {a} requires a path")
-                    _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=True, must_exist=False)
+                    _resolve_relative_to_cwd(
+                        ctx, args[idx + 1], cwd_resolved, for_write=True, must_exist=False, effective_profile=effective_profile
+                    )
                     idx += 2
                 continue
             if name in val_skip and not has_eq:
@@ -1655,7 +1808,13 @@ def _build_go_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> 
     return [go_bin, *args]
 
 
-def _build_cargo_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> list[str]:
+def _build_cargo_argv(
+    ctx: GatewayContext,
+    args: list[str],
+    cwd_resolved: Path,
+    *,
+    effective_profile: str | None = None,
+) -> list[str]:
     if not args or args[0] not in ("check", "test", "clippy", "build"):
         raise GatewayPermissionError(
             "cargo_check requires args[0] in {'check', 'test', 'clippy', 'build'}",
@@ -1687,12 +1846,16 @@ def _build_cargo_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) 
             if a == fl:
                 if idx + 1 >= len(args):
                     raise ValueError(f"cargo flag {a} requires a path")
-                _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=must_ex)
+                _resolve_relative_to_cwd(
+                    ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=must_ex, effective_profile=effective_profile
+                )
                 idx += 2
                 matched_j = True
                 break
             if a.startswith(fl + "="):
-                _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=must_ex)
+                _resolve_relative_to_cwd(
+                    ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=must_ex, effective_profile=effective_profile
+                )
                 idx += 1
                 matched_j = True
                 break
@@ -1996,6 +2159,7 @@ def _build_allowlisted_argv(
     *,
     base_root: Path | None = None,
     root_prefix: str = "",
+    effective_profile: str | None = None,
 ) -> tuple[list[str], Path, Path]:
     if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         raise ValueError("args must be a list of strings")
@@ -2006,11 +2170,25 @@ def _build_allowlisted_argv(
         if "\x00" in a or len(a) > max_arg_len:
             raise ValueError(f"invalid argument content or length (max {max_arg_len} chars for {tool})")
 
+    if effective_profile is not None:
+        eff_prof = effective_profile.strip().lower()
+        eff_ro = eff_prof not in ("standard", "power")
+        eff_shell = (eff_prof == "power") and ctx.runtime.is_allow_shell()
+    else:
+        eff_ro = ctx.runtime.is_read_only()
+        eff_shell = ctx.runtime.is_allow_shell() and not eff_ro
+
+    if eff_ro and not _is_tool_call_readonly(tool, args):
+        raise GatewayPermissionError(
+            f"Tool '{tool}' with given arguments is blocked in read-only mode",
+            hint="Only strictly read-only commands (rg, read-only git, session_sync list/resume, wt list/diff) are allowed in Read-Only mode.",
+        )
+
     eff_root = base_root if base_root is not None else ctx.get_workspace_root()
     py_exe = sys.executable
 
     if tool == "shell":
-        if not ctx.runtime.is_allow_shell() or ctx.runtime.is_read_only():
+        if not eff_shell:
             raise GatewayPermissionError(
                 "Shell execution is disabled (requires Power mode / TASK_GATEWAY_ALLOW_SHELL=1)",
                 hint="Switch to Power mode in /ui or set TASK_GATEWAY_SECURITY_PROFILE=power in gateway.env.",
@@ -2024,12 +2202,19 @@ def _build_allowlisted_argv(
             raise ValueError("tool='shell' requires args=['<command>'] (a single non-empty command string)")
         return _build_shell_argv(ctx, args[0]), cwd_resolved, eff_root
     if tool == "git":
-        return _build_git_argv(ctx, args, cwd_resolved, base_root=eff_root, root_prefix=root_prefix)
+        return _build_git_argv(
+            ctx,
+            args,
+            cwd_resolved,
+            base_root=eff_root,
+            root_prefix=root_prefix,
+            effective_profile=effective_profile,
+        )
     if tool == "rg":
         return _build_rg_argv(ctx, args, cwd_resolved), cwd_resolved, eff_root
     if tool == "pytest":
         proj_py = _resolve_project_python(cwd_resolved, eff_root, required_module="pytest")
-        argv_pt = _build_pytest_argv(ctx, args, cwd_resolved, proj_py)
+        argv_pt = _build_pytest_argv(ctx, args, cwd_resolved, proj_py, effective_profile=effective_profile)
         if proj_py == sys.executable:
             import importlib.util
             if importlib.util.find_spec("pytest") is None:
@@ -2040,20 +2225,20 @@ def _build_allowlisted_argv(
     if tool == "python_check":
         req_mod = args[0] if (args and args[0] in ("ruff", "mypy")) else ""
         proj_py = _resolve_project_python(cwd_resolved, eff_root, required_module=req_mod)
-        return _build_python_check_argv(ctx, args, cwd_resolved, proj_py), cwd_resolved, eff_root
+        return _build_python_check_argv(ctx, args, cwd_resolved, proj_py, effective_profile=effective_profile), cwd_resolved, eff_root
     if tool in ("npm_test", "bun_test"):
-        return _build_npm_bun_argv(ctx, tool, args, cwd_resolved), cwd_resolved, eff_root
+        return _build_npm_bun_argv(ctx, tool, args, cwd_resolved, effective_profile=effective_profile), cwd_resolved, eff_root
     if tool == "go_test":
-        return _build_go_argv(ctx, args, cwd_resolved), cwd_resolved, eff_root
+        return _build_go_argv(ctx, args, cwd_resolved, effective_profile=effective_profile), cwd_resolved, eff_root
     if tool == "cargo_check":
-        return _build_cargo_argv(ctx, args, cwd_resolved), cwd_resolved, eff_root
+        return _build_cargo_argv(ctx, args, cwd_resolved, effective_profile=effective_profile), cwd_resolved, eff_root
     if tool == "session_sync":
         return _build_session_sync_argv(ctx, args, cwd_resolved, py_exe), cwd_resolved, eff_root
     if tool == "wt":
         return _build_wt_argv(ctx, args, cwd_resolved, py_exe)
 
     allowed_list = "git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt"
-    if ctx.runtime.is_allow_shell() and not ctx.runtime.is_read_only():
+    if eff_shell:
         allowed_list += ", shell"
     raise GatewayPermissionError(
         f"Unsupported tool '{tool}'. Allowed: {allowed_list}",

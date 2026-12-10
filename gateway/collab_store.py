@@ -45,6 +45,13 @@ STRUCTURED_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "blocked": ("blocked_by", "unblocked_by", "advances_while_blocked"),
     "done": ("diff", "tests", "risks", "next_step"),
 }
+# Optional structured fields accepted in addition to the required ones.
+# `done.report` is a workspace-relative path to the full report file, so a
+# peer agent can read the deliverable from the shared workspace instead of
+# relying on chat history.
+STRUCTURED_OPTIONAL_FIELDS: dict[str, tuple[str, ...]] = {
+    "done": ("report",),
+}
 MAX_STRUCTURED_FIELD_CHARS = 1000
 VALID_TRUST_TIERS: tuple[str, ...] = ("human", "agent")
 
@@ -456,11 +463,13 @@ class CollabStore:
             )
         if not isinstance(structured, dict):
             raise ValueError("'structured' must be an object of string fields")
-        unknown = sorted(str(k) for k in structured if str(k) not in required)
+        optional = STRUCTURED_OPTIONAL_FIELDS.get(kind, ())
+        allowed = required + optional
+        unknown = sorted(str(k) for k in structured if str(k) not in allowed)
         if unknown:
             raise ValueError(
                 f"unknown 'structured' field(s) for kind={kind!r}: {', '.join(unknown)} "
-                f"(allowed: {', '.join(required)})"
+                f"(allowed: {', '.join(allowed)})"
             )
         clean: dict[str, str] = {}
         missing: list[str] = []
@@ -486,6 +495,41 @@ class CollabStore:
                 f"kind={kind!r} structured post is missing non-empty field(s): {', '.join(missing)} "
                 f"(required: {', '.join(required)})"
             )
+        for field in optional:
+            if field not in structured:
+                continue
+            value = structured.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"'structured.{field}' must be a non-empty string when supplied")
+            if "\x00" in value or "\r" in value or "\n" in value:
+                raise ValueError(f"'structured.{field}' must be a single-line workspace-relative path")
+            text = value.strip().replace("\\", "/")
+            if text.startswith("/"):
+                raise ValueError(
+                    f"'structured.{field}' must be a workspace-relative path "
+                    "(no absolute paths, drive letters, URLs, or '..' segments)"
+                )
+            text = re.sub(r"/{2,}", "/", text)
+            while text.startswith("./"):
+                text = text[2:]
+            text = text.rstrip("/")
+            if not text or text == ".":
+                raise ValueError(f"'structured.{field}' must name a file inside the workspace")
+            if (
+                text.startswith("/")
+                or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", text)
+                or ".." in text.split("/")
+            ):
+                raise ValueError(
+                    f"'structured.{field}' must be a workspace-relative path "
+                    "(no absolute paths, drive letters, URLs, or '..' segments)"
+                )
+            if len(text) > MAX_STRUCTURED_FIELD_CHARS:
+                raise ValueError(
+                    f"'structured.{field}' exceeds max length of {MAX_STRUCTURED_FIELD_CHARS} chars"
+                )
+            self._guard_secret(text, f"structured.{field}")
+            clean[field] = text
         return clean
 
     def post_message(
@@ -1575,6 +1619,8 @@ class CollabStore:
             if h_row is None and act_cnt == 0:
                 with self._beacon_lock:
                     if self._beacon_gen == gen_before:
+                        if len(self._beacon_cache) >= 32:
+                            self._beacon_cache.clear()
                         self._beacon_cache[age_key] = (gen_before, now, None)
                 return None
             out: dict[str, Any] = {
@@ -1592,6 +1638,8 @@ class CollabStore:
             }
             with self._beacon_lock:
                 if self._beacon_gen == gen_before:
+                    if len(self._beacon_cache) >= 32:
+                        self._beacon_cache.clear()
                     self._beacon_cache[age_key] = (gen_before, now, dict(out))
             return out
         finally:

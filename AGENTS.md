@@ -68,6 +68,8 @@ python init.py --non-interactive --workspace "<USER_WORKSPACE>"
 python verify.py --spawn-temp
 ```
 
+If contributing code changes to GemBridge itself, see [`CONTRIBUTING.md`](CONTRIBUTING.md): edit canonical submodules under `gateway/routes/` and `gateway/mcp/` rather than compatibility facades (`gateway/rest_routes.py`, `gateway/mcp_server.py`), and keep imports within the CI-enforced layer boundaries.
+
 ## 3. Secret Hygiene (Hard Line)
 
 - **NEVER** read, print, or echo `TASK_GATEWAY_TOKEN` from `~/.local-agent-gateway/gateway.env` into chat logs.

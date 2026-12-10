@@ -142,8 +142,8 @@ GemBridge can aggregate your existing local `stdio` MCP servers behind the same 
 
 | Path | Role |
 | :--- | :--- |
-| `gateway/task_gateway.py` | Loopback ASGI server (`127.0.0.1:8787`), REST `/v1/*`, `/jobs`, live `RuntimeConfig` |
-| `gateway/mcp_server.py` | Native MCP Streamable HTTP (`/mcp`), SSE notifications, OAuth 2.1 PKCE/DCR & 2-minute pairing codes |
+| `gateway/task_gateway.py` & `gateway/routes/` | Loopback ASGI server (`127.0.0.1:8787`), modular REST `/v1/*` routes (`files`, `exec_jobs`, `state`, `extras`; `rest_routes.py` facade), `/jobs`, live `RuntimeConfig` |
+| `gateway/mcp/` & `gateway/oauth_server.py` | Native MCP Streamable HTTP (`/mcp`: `schemas`, `instructions`, `dispatch`, `transport`; `mcp_server.py` facade), SSE notifications, OAuth 2.1 PKCE/DCR & 2-minute pairing codes |
 | `gateway/mcp_hub.py` | Stdlib `stdio` MCP bridge, editor discovery, 1-click presets, `direct`/`catalog` routing, 48 KB output budget |
 | `gateway/local_ui.py` & `ui_assets/` | Zero-build loopback Local Control Center (`/ui`) with strict proxy `404`, CSRF, and nonce CSP |
 | `gateway/code_tools.py`, `office_ops.py`, `vision_bridge.py`, `runtime_extras.py` | EOL/BOM-preserving atomic file patching, optional hardened `[office]` ops, stdlib vision/OS OCR fallback, checkpoints, persistent process pool |
@@ -151,6 +151,8 @@ GemBridge can aggregate your existing local `stdio` MCP servers behind the same 
 | `gateway/cli.py`, `doctor.py`, `service.py`, `task_gateway_ctl.py` | Unified `gembridge` CLI, diagnostics, OS background services, and process-tree supervisor |
 | `gateway/session_sync.py` & `wt.py` | SQLite WAL cross-agent session handoff (`ACTIVE_SESSIONS.md`) and Git worktree manager |
 | `native/rg_shim.c` | Optional Windows C shim capping `rg --json` lines to prevent 64 KiB pipe stalls on minified files |
+
+For the full submodule layout, CI-enforced import boundaries, and contributor workflow, see [`CONTRIBUTING.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/CONTRIBUTING.md).
 
 ## Security model
 

@@ -42,7 +42,6 @@ from ..security import (
     BodyTooLargeError,
     GatewayPermissionError,
     _check_auth_async,
-    _check_write_allowed,
     _client_ip,
     _error_json,
     _format_display_rel,
@@ -51,6 +50,7 @@ from ..security import (
     _sanitize_args_for_audit,
     audit_event,
     get_caller_identity,
+    resolve_effective_profile,
     resolve_workspace_path_with_root,
 )
 from ..verify_and_compact import MAX_COMPACT_OUTPUT_CHARS
@@ -58,6 +58,7 @@ from ._common import (
     _compact_command_output,
     _parse_bool_flag,
     _record_auto_activity,
+    require_write_access,
 )
 
 _AUTO_COMPACT_EXEMPT_SHELL_RE = re.compile(
@@ -72,17 +73,9 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> JSONResponse:
         assert err is not None
         return err
     ip = _client_ip(ctx, request)
-    w_err = _check_write_allowed(ctx, ip, "POST", "/v1/shell")
+    w_err = require_write_access(ctx, request, require_shell=True, endpoint="/v1/shell")
     if w_err is not None:
         return w_err
-    if not ctx.runtime.is_allow_shell():
-        audit_event(ctx, ip, "POST", "/v1/shell", 403, {"reason": "shell_disabled"})
-        return _error_json(
-            ctx,
-            403,
-            "Shell execution is disabled (requires Power mode / TASK_GATEWAY_ALLOW_SHELL=1)",
-            hint="Switch to Power mode in /ui or set TASK_GATEWAY_SECURITY_PROFILE=power in gateway.env.",
-        )
     try:
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
         command = body.get("command")
@@ -231,9 +224,10 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> JSONResponse:
         args = body.get("args") or []
         if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
             return _error_json(ctx, 400, "args must be a list of strings")
+        eff_profile = resolve_effective_profile(ctx, request)
         is_ro_call = _is_tool_call_readonly(tool, args)
         if not is_ro_call:
-            w_err = _check_write_allowed(ctx, ip, "POST", "/v1/exec")
+            w_err = require_write_access(ctx, request, require_shell=(tool == "shell"), endpoint="/v1/exec")
             if w_err is not None:
                 return w_err
         timeout_sec = max(1, min(ctx.max_sync_timeout, int(body.get("timeout_sec", 20))))
@@ -248,7 +242,13 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> JSONResponse:
                 hint=f"Switch {root_prefix} to Read-Write (:rw) in /ui -> Workspace to run '{tool}' inside it.",
             )
         argv, effective_cwd, effective_root = _build_allowlisted_argv(
-            ctx, tool, args, cwd_resolved, base_root=base_root, root_prefix=root_prefix
+            ctx,
+            tool,
+            args,
+            cwd_resolved,
+            base_root=base_root,
+            root_prefix=root_prefix,
+            effective_profile=eff_profile,
         )
         rel_eff = _format_display_rel(ctx, effective_cwd)
 
@@ -389,9 +389,10 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> JSONRespo
         args = body.get("args") or []
         if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
             return _error_json(ctx, 400, "args must be a list of strings")
+        eff_profile = resolve_effective_profile(ctx, request)
         is_ro_call = _is_tool_call_readonly(tool, args)
         if not is_ro_call:
-            w_err = _check_write_allowed(ctx, ip, "POST", "/jobs")
+            w_err = require_write_access(ctx, request, require_shell=(tool == "shell"), endpoint="/jobs")
             if w_err is not None:
                 return w_err
         timeout_sec = max(5, min(ctx.max_job_timeout, int(body.get("timeout_sec", 300))))
@@ -414,7 +415,13 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> JSONRespo
                 hint=f"Switch {root_prefix} to Read-Write (:rw) in /ui -> Workspace to run '{tool}' inside it.",
             )
         argv, effective_cwd, effective_root = _build_allowlisted_argv(
-            ctx, tool, args, cwd_resolved, base_root=base_root, root_prefix=root_prefix
+            ctx,
+            tool,
+            args,
+            cwd_resolved,
+            base_root=base_root,
+            root_prefix=root_prefix,
+            effective_profile=eff_profile,
         )
         rel_eff = _format_display_rel(ctx, effective_cwd)
 
@@ -706,7 +713,7 @@ async def handle_jobs_cancel(ctx: GatewayContext, request: Request) -> JSONRespo
         assert err is not None
         return err
     ip = _client_ip(ctx, request)
-    w_err = _check_write_allowed(ctx, ip, "POST", f"/jobs/{request.path_params['job_id']}/cancel")
+    w_err = require_write_access(ctx, request, endpoint=f"/jobs/{request.path_params['job_id']}/cancel")
     if w_err is not None:
         return w_err
     job_id = request.path_params["job_id"]
@@ -724,29 +731,20 @@ async def handle_jobs_cancel(ctx: GatewayContext, request: Request) -> JSONRespo
 
 async def _check_proc_power_gate(
     ctx: GatewayContext,
-    ip: str,
-    method: str,
+    request: Request,
     endpoint: str,
-    *,
-    mutating: bool,
 ) -> JSONResponse | None:
-    if mutating:
-        w_err = _check_write_allowed(ctx, ip, method, endpoint)
-        if w_err is not None:
-            return w_err
-    if ctx.runtime.is_read_only() or not ctx.runtime.is_allow_shell():
-        audit_event(ctx, ip, method, endpoint, 403, {"reason": "procs_disabled"})
-        return _error_json(
-            ctx,
-            403,
-            "Persistent process management is disabled (requires Power mode / TASK_GATEWAY_ALLOW_SHELL=1)",
-            hint="Switch to Power mode in /ui or set TASK_GATEWAY_SECURITY_PROFILE=power in gateway.env.",
-        )
-    return None
+    return require_write_access(ctx, request, require_shell=True, endpoint=endpoint)
 
 
-async def _do_procs_start(ctx: GatewayContext, ip: str, endpoint: str, body: dict[str, Any]) -> JSONResponse:
-    gate = await _check_proc_power_gate(ctx, ip, "POST", endpoint, mutating=True)
+async def _do_procs_start(
+    ctx: GatewayContext,
+    request: Request,
+    ip: str,
+    endpoint: str,
+    body: dict[str, Any],
+) -> JSONResponse:
+    gate = await _check_proc_power_gate(ctx, request, endpoint)
     if gate is not None:
         return gate
     command = body.get("command")
@@ -789,8 +787,15 @@ async def _do_procs_start(ctx: GatewayContext, ip: str, endpoint: str, body: dic
     return JSONResponse(res)
 
 
-async def _do_procs_read(ctx: GatewayContext, ip: str, endpoint: str, body: dict[str, Any]) -> JSONResponse:
-    gate = await _check_proc_power_gate(ctx, ip, "POST", endpoint, mutating=False)
+async def _do_procs_read(
+    ctx: GatewayContext,
+    request: Request,
+    ip: str,
+    endpoint: str,
+    body: dict[str, Any],
+) -> JSONResponse:
+    _ = ip
+    gate = await _check_proc_power_gate(ctx, request, endpoint)
     if gate is not None:
         return gate
     proc_id = str(body.get("proc_id", "")).strip()
@@ -811,8 +816,14 @@ async def _do_procs_read(ctx: GatewayContext, ip: str, endpoint: str, body: dict
     return JSONResponse(res)
 
 
-async def _do_procs_write(ctx: GatewayContext, ip: str, endpoint: str, body: dict[str, Any]) -> JSONResponse:
-    gate = await _check_proc_power_gate(ctx, ip, "POST", endpoint, mutating=True)
+async def _do_procs_write(
+    ctx: GatewayContext,
+    request: Request,
+    ip: str,
+    endpoint: str,
+    body: dict[str, Any],
+) -> JSONResponse:
+    gate = await _check_proc_power_gate(ctx, request, endpoint)
     if gate is not None:
         return gate
     proc_id = str(body.get("proc_id", "")).strip()
@@ -836,16 +847,28 @@ async def _do_procs_write(ctx: GatewayContext, ip: str, endpoint: str, body: dic
     return JSONResponse(res)
 
 
-async def _do_procs_list(ctx: GatewayContext, ip: str, endpoint: str) -> JSONResponse:
-    gate = await _check_proc_power_gate(ctx, ip, "GET", endpoint, mutating=False)
+async def _do_procs_list(
+    ctx: GatewayContext,
+    request: Request,
+    ip: str,
+    endpoint: str,
+) -> JSONResponse:
+    _ = ip
+    gate = await _check_proc_power_gate(ctx, request, endpoint)
     if gate is not None:
         return gate
     items = await asyncio.to_thread(ctx.procs.list_procs)
     return JSONResponse({"ok": True, "count": len(items), "procs": items})
 
 
-async def _do_procs_stop(ctx: GatewayContext, ip: str, endpoint: str, body: dict[str, Any]) -> JSONResponse:
-    gate = await _check_proc_power_gate(ctx, ip, "POST", endpoint, mutating=True)
+async def _do_procs_stop(
+    ctx: GatewayContext,
+    request: Request,
+    ip: str,
+    endpoint: str,
+    body: dict[str, Any],
+) -> JSONResponse:
+    gate = await _check_proc_power_gate(ctx, request, endpoint)
     if gate is not None:
         return gate
     proc_id = str(body.get("proc_id", "")).strip()
@@ -864,7 +887,7 @@ async def handle_procs_start(ctx: GatewayContext, request: Request) -> JSONRespo
     ip = _client_ip(ctx, request)
     try:
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
-        return await _do_procs_start(ctx, ip, "/v1/procs/start", body)
+        return await _do_procs_start(ctx, request, ip, "/v1/procs/start", body)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e))
     except PermissionError as e:
@@ -887,7 +910,7 @@ async def handle_procs_read(ctx: GatewayContext, request: Request) -> JSONRespon
         pp_id = (request.path_params.get("proc_id") or "").strip()
         if pp_id and not str(body.get("proc_id", "")).strip():
             body = {**body, "proc_id": pp_id}
-        return await _do_procs_read(ctx, ip, "/v1/procs/read", body)
+        return await _do_procs_read(ctx, request, ip, "/v1/procs/read", body)
     except KeyError as e:
         return _error_json(ctx, 404, str(e))
     except Exception as e:
@@ -905,7 +928,7 @@ async def handle_procs_write(ctx: GatewayContext, request: Request) -> JSONRespo
         pp_id = (request.path_params.get("proc_id") or "").strip()
         if pp_id and not str(body.get("proc_id", "")).strip():
             body = {**body, "proc_id": pp_id}
-        return await _do_procs_write(ctx, ip, "/v1/procs/write", body)
+        return await _do_procs_write(ctx, request, ip, "/v1/procs/write", body)
     except KeyError as e:
         return _error_json(ctx, 404, str(e))
     except RuntimeError as e:
@@ -919,7 +942,7 @@ async def handle_procs_list(ctx: GatewayContext, request: Request) -> JSONRespon
     if not ok:
         assert err is not None
         return err
-    return await _do_procs_list(ctx, _client_ip(ctx, request), "/v1/procs/list")
+    return await _do_procs_list(ctx, request, _client_ip(ctx, request), "/v1/procs/list")
 
 
 async def handle_procs_stop(ctx: GatewayContext, request: Request) -> JSONResponse:
@@ -930,7 +953,7 @@ async def handle_procs_stop(ctx: GatewayContext, request: Request) -> JSONRespon
     ip = _client_ip(ctx, request)
     try:
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
-        return await _do_procs_stop(ctx, ip, "/v1/procs/stop", body)
+        return await _do_procs_stop(ctx, request, ip, "/v1/procs/stop", body)
     except KeyError as e:
         return _error_json(ctx, 404, str(e))
     except Exception as e:
@@ -947,15 +970,15 @@ async def handle_procs_manage(ctx: GatewayContext, request: Request) -> JSONResp
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
         action = str(body.get("action", "")).strip().lower()
         if action == "start":
-            return await _do_procs_start(ctx, ip, "/v1/procs/start", body)
+            return await _do_procs_start(ctx, request, ip, "/v1/procs/start", body)
         if action == "read":
-            return await _do_procs_read(ctx, ip, "/v1/procs/read", body)
+            return await _do_procs_read(ctx, request, ip, "/v1/procs/read", body)
         if action == "write":
-            return await _do_procs_write(ctx, ip, "/v1/procs/write", body)
+            return await _do_procs_write(ctx, request, ip, "/v1/procs/write", body)
         if action == "list":
-            return await _do_procs_list(ctx, ip, "/v1/procs/list")
+            return await _do_procs_list(ctx, request, ip, "/v1/procs/list")
         if action == "stop":
-            return await _do_procs_stop(ctx, ip, "/v1/procs/stop", body)
+            return await _do_procs_stop(ctx, request, ip, "/v1/procs/stop", body)
         return _error_json(ctx, 400, f"Invalid proc_manage action: {action!r} (expected start, read, write, list, or stop)")
     except KeyError as e:
         return _error_json(ctx, 404, str(e))
