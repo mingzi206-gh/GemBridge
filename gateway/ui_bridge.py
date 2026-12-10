@@ -1360,14 +1360,14 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         assert body is not None
         node_id = str(body.get("node_id") or "").strip()
         alias = str(body.get("alias") or "").strip()
-        ttl_sec = int(body.get("ttl_sec") or 120)
         try:
+            ttl_sec = int(body.get("ttl_sec") or 120)
             res = await asyncio.to_thread(ctx.node_registry.create_join_code, node_id, alias=alias, ttl_sec=ttl_sec)
             audit_event(ctx, "127.0.0.1", "POST", "/_local/api/nodes/pair", 200, {"node_id": res["node_id"]})
             return JSONResponse({"ok": True, **res}, status_code=200, headers=_LOCAL_NO_STORE)
         except mesh_security.NodeValidationError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_LOCAL_NO_STORE)
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_LOCAL_NO_STORE)
 
     async def handle_local_nodes_revoke(request: Request) -> Response:

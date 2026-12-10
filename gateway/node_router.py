@@ -158,6 +158,7 @@ class AsyncHttp11Pool:
                     pass
                 continue
             return pc
+        self._pools.pop(key, None)
         return None
 
     def _release(self, key: tuple[str, str, int], pc: _PooledConn) -> None:
@@ -420,31 +421,6 @@ class NodeTransport:
         on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         raise NotImplementedError
-
-
-class LocalTransport(NodeTransport):
-    """In-process dispatch to the Hub's local GatewayContext."""
-
-    def __init__(
-        self,
-        local_dispatcher: Callable[[str, dict[str, Any], dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]] | None = None,
-    ) -> None:
-        self._local_dispatcher = local_dispatcher
-
-    async def invoke(
-        self,
-        node_id: str,
-        tool_name: str,
-        arguments: dict[str, Any],
-        *,
-        rpc_id: str,
-        caller_meta: dict[str, Any],
-        timeout_sec: float = DEFAULT_RPC_TIMEOUT_S,
-        on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
-    ) -> tuple[int, dict[str, Any]]:
-        if self._local_dispatcher is None:
-            return 500, {"ok": False, "error": "Local dispatcher not configured"}
-        return await self._local_dispatcher(tool_name, arguments, caller_meta)
 
 
 class DirectMeshHttpTransport(NodeTransport):
@@ -1424,8 +1400,11 @@ def build_hub_node_routes(ctx: Any) -> list[Route]:
         conn_gen = str(envelope.get("conn_gen") or "").strip()
         rpc_id = str(envelope.get("rpc_id") or "").strip()
         kind = str(envelope.get("kind") or "final").strip().lower()
-        status_code = int(envelope.get("status_code") or 200)
-        seq = int(envelope.get("seq") or 0)
+        try:
+            status_code = int(envelope.get("status_code") or 200)
+            seq = int(envelope.get("seq") or 0)
+        except (ValueError, TypeError):
+            return JSONResponse({"ok": False, "error": "Invalid status_code or seq"}, status_code=400)
         payload = envelope.get("payload") if isinstance(envelope.get("payload"), dict) else {}
 
         ok, st, msg = await broker.handle_reply_frame(
