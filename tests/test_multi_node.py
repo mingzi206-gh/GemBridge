@@ -549,6 +549,11 @@ class TestPhase1BRegistryAndMeshDetect(unittest.TestCase):
             "未知适配器 EasyTier:\r\n"
             "   IPv4 地址 . . . . . . . . . . . . : 10.126.126.2\r\n"
             "   子网掩码  . . . . . . . . . . . . : 255.255.255.0\r\n\r\n"
+            "未知适配器 et_10_dwfd:\r\n"
+            "   IPv4 地址 . . . . . . . . . . . . : 10.126.126.5\r\n"
+            "   子网掩码  . . . . . . . . . . . . : 255.255.255.0\r\n\r\n"
+            "未知适配器 wg0:\r\n"
+            "   IPv4 地址 . . . . . . . . . . . . : 10.77.0.2\r\n\r\n"
             "未知适配器 Tailscale:\r\n"
             "   IPv4 地址 . . . . . . . . . . . . : 100.64.0.9\r\n"
         )
@@ -563,6 +568,8 @@ class TestPhase1BRegistryAndMeshDetect(unittest.TestCase):
             kept,
             [
                 ("未知适配器 EasyTier", "10.126.126.2", "easytier"),
+                ("未知适配器 et_10_dwfd", "10.126.126.5", "easytier"),
+                ("未知适配器 wg0", "10.77.0.2", "wireguard"),
                 ("未知适配器 Tailscale", "100.64.0.9", "tailscale"),
             ],
         )

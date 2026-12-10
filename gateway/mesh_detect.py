@@ -88,7 +88,7 @@ _EXCLUDED_IFACE_SUBSTRINGS = (
 )
 
 # Strictly allowed encrypted overlay/tunnel interface prefixes & keywords.
-_OVERLAY_IFACE_RE = re.compile(r"^(?:utun\d*|wg\d*|tailscale\d*|et\d*|easytier[a-z0-9_-]*)$", re.IGNORECASE)
+_OVERLAY_IFACE_RE = re.compile(r"^(?:utun\d*|wg\d*|tailscale\d*|et(?:_[a-z0-9_]+|\d*)|easytier[a-z0-9_-]*)$", re.IGNORECASE)
 _IPV4_RE = re.compile(r"\b((?:\d{1,3}\.){3}\d{1,3})\b")
 
 
@@ -143,13 +143,13 @@ def classify_overlay_interface(iface_name: str, ip_str: str = "") -> str | None:
         return None
     low = raw.lower()
 
-    # Check explicit overlay names FIRST for Windows adapters like "Unknown adapter EasyTier"
-    # or "Ethernet adapter Tailscale" that might contain generic OS prefixes!
-    if "easytier" in low or re.fullmatch(r"et\d+", low):
+    # Check explicit overlay names FIRST for Windows adapters like "Unknown adapter EasyTier",
+    # "未知适配器 et_10_dwfd", or "Ethernet adapter Tailscale" that contain generic OS prefixes!
+    if "easytier" in low or re.search(r"(?:^|[\s:])et(?:_[a-z0-9_]+|\d+)$", low):
         return "easytier"
     if "tailscale" in low:
         return "tailscale"
-    if "wireguard" in low or re.fullmatch(r"wg\d+", low):
+    if "wireguard" in low or re.search(r"(?:^|[\s:])wg\d+$", low):
         return "wireguard"
 
     # Reject physical & container/VM adapters strictly.
