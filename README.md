@@ -8,7 +8,9 @@
 
 **English** | [简体中文](https://github.com/mingzi206-gh/GemBridge/blob/main/README_zh.md) | [Security Policy](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md) | [Changelog](https://github.com/mingzi206-gh/GemBridge/blob/main/CHANGELOG.md)
 
-GemBridge is a local MCP server (`/mcp`, OAuth 2.1 + Bearer) and async task gateway (`/v1/*`, `/jobs`) that lets cloud AI clients like Gemini Web and Claude Web work directly on your local repositories over HTTPS.
+GemBridge is a local MCP server (`/mcp`, OAuth 2.1 + Bearer) and async task gateway (`/v1/*`, `/jobs`) that lets cloud AI web clients like **Gemini Web**, **Claude Web**, and **Meta Muse** work directly on your local repositories over HTTPS.
+
+Even when a cloud client has no native Windows/desktop app and runs inside an isolated cloud VM that cannot reach `localhost`, GemBridge bridges it straight to your local project files, test runners, and existing local `stdio` MCP servers with automatic pre-mutation snapshots and 1-click rollback.
 
 It requires no custom domain, runs with two Python dependencies (`starlette`, `uvicorn`), and includes a loopback-only desktop console for managing workspaces, permissions, checkpoints, one-time pairing codes, and local `stdio` MCP servers.
 
@@ -17,8 +19,8 @@ It requires no custom domain, runs with two Python dependencies (`starlette`, `u
 ## What it does
 
 - **Native Remote MCP (`/mcp`)**: Streamable HTTP (`2025-11-25`, including `notifications/progress` SSE keepalive streaming when `progressToken` is supplied) with built-in OAuth 2.1 (PKCE S256, Dynamic Client Registration, 2-minute one-time pairing codes, refresh token family revocation) and Bearer auth.
-- **Built for Cloud-Web Speed**: Atomic edit + inline verify + optional auto-rollback (`files_patch(..., verify="pytest ...", rollback_on_fail=true)` with `.venv` auto-detection and `sha256` concurrent-edit guard), framework-aware test/build log compaction (`compact=true`), batched search/glob/outline (`files_search_batch`, up to 8 concurrent queries per turn), 1-shot session orientation (`workspace_spec(include=["tree", "git", "runtime", "ports", "hub", "memory"])`), event-driven smart waits (`wait_sec` up to 25s), and pure-sleep fast-fail guardrails.
-- **Persistent Local Memory & Multi-Client Coordination**: Zero-dependency SQLite WAL + FTS5 shared memory (`memory_manage`, 3-layer progressive disclosure, human-pinned rules, automatic conflict detection & 1-click yield if you already run an external memory MCP like `magpie-memory` or `mem0`), plus a multi-client / multi-agent coordination board (`collab_board`), advisory file leases, OAuth client aliases, and a silent Auto Flight Recorder (`activity_trail`) for 1-turn handoffs across web clients, CLIs, and IDEs.
+- **Built for Cloud-Web Speed**: Atomic edit + inline verify + optional auto-rollback (`files_patch(..., verify="pytest ...", rollback_on_fail=true)` with `.venv` auto-detection and `sha256` concurrent-edit guard), framework-aware test/build/shell log compaction (`compact=true`, post-redaction while keeping `files_read`/`files_patch` strictly lossless), batched search/glob/outline (`files_search_batch`, up to 8 concurrent queries per turn), cached `tools/list`, 1-shot session orientation (`workspace_spec(include=["tree", "git", "runtime", "ports", "hub", "memory"])`), event-driven smart waits, and pure-sleep fast-fail guardrails.
+- **Persistent Local Memory & Multi-Client Coordination**: Zero-dependency SQLite WAL + FTS5 shared memory (`memory_manage`, 3-layer progressive disclosure, human-pinned rules, automatic conflict detection & 1-click yield if you already run an external memory MCP like `magpie-memory` or `mem0`), plus a multi-client / multi-agent coordination board (`collab_board`, including an optional structured blocker inbox `action="blockers"` and verification gate), advisory file leases, OAuth client aliases, and a silent Auto Flight Recorder (`activity_trail`) for 1-turn handoffs across web clients, CLIs, and IDEs.
 - **Local Control Center (`/ui`)**: Loopback-only web console (`http://127.0.0.1:8787/ui`, returns `404` on any proxied request) to change folders, switch permission profiles live, manage OAuth grant aliases and 2-minute pairing codes, post human overseer directives, inspect background processes, and roll back file edits.
 - **Local MCP Hub with 40s Auto-Async Promotion**: Imports existing local `stdio` MCP servers from Claude Desktop, Claude Code, Cursor, Antigravity, Gemini CLI, VS Code, Windsurf, and Codex CLI, supports MCP `roots/list`, curated 1-click presets, `direct`/`catalog` routing, and automatically promotes slow bridged calls (>40s) into background `hub_*` jobs polled via `job_status` without hitting cloud 60s HTTP timeouts.
 - **Automatic Snapshots & Guardrails**: Saves pre-mutation file snapshots with diff/rollback, keeps `.env`, `.ssh`, private keys, OS core directories, protected local control ports (CDP/proxy/GUI), and `~/.local-agent-gateway` isolated, and redacts secrets and `Set-Cookie`/`Authorization` headers from tool output.
@@ -33,10 +35,14 @@ Requires Python 3.11+ and an HTTPS tunnel when connecting cloud clients ([Tailsc
 # Run without installing (recommended for quick start)
 uvx gembridge up --workspace /path/to/your/code
 
+# Optional: include hardened .xlsx / .docx / .pdf support (office_read & office_write)
+uvx "gembridge[office]" up --workspace /path/to/your/code
+
 # Or install persistently via pip / uv tool (recommended for daily use & OS services)
-pip install gembridge
+pip install gembridge                 # core (2 deps: starlette + uvicorn)
+pip install "gembridge[office]"       # optional: adds openpyxl, python-docx, pypdf
 gembridge up                                            # opens loopback /ui setup on first run
-gembridge up --workspace /path/to/your/code             # Power mode (default, 24 tools)
+gembridge up --workspace /path/to/your/code             # Power mode (default, 24 tools; 26 with [office])
 gembridge up --workspace /path/to/your/code --standard  # Standard mode (22 allowlisted tools, no shell)
 gembridge up --workspace /path/to/your/code --read-only # Read-only mode (15 read-only tools)
 ```
@@ -69,10 +75,15 @@ Paste this repository URL into Antigravity, Claude Code, Codex, or Cursor and as
 
 ## Connecting clients
 
-1. Copy the HTTPS `/mcp` URL from the terminal output or from `http://127.0.0.1:8787/ui`.
-2. Add it as a Custom MCP server in Gemini Web, Claude Web, Cursor, Claude Code, Antigravity, or VS Code.
+1. Copy the HTTPS `/mcp` URL from the terminal output or from `http://127.0.0.1:8787/ui` (for example `https://<your-host>.ts.net/mcp`).
+2. Add it as a Custom MCP server in **Gemini Web**, **Claude Web**, **Meta Muse** (gives Muse Web full local Windows/macOS/Linux workspace + local `stdio` MCP access without a native desktop app), **Cursor**, **Claude Code**, **Antigravity**, or **VS Code**.
 3. For **OAuth 2.1 web clients**, generate a **2-minute one-time pairing code** via `gembridge pair` or click **Generate 2m Pairing Code** in `/ui`, then paste that `XXXX-XXXX` code into the local authorization page (so your master `TASK_GATEWAY_TOKEN` never touches a browser form). Pasting the master token directly also remains supported.
 4. For **Bearer clients**, pass `Authorization: Bearer <TASK_GATEWAY_TOKEN>` (use `gembridge token` to copy privately to clipboard).
+
+> [!IMPORTANT]
+> **Gemini Web activation step (common pitfall)**: Seeing `Live schema N / N tools` in Gemini Developer Mode means OAuth and `/mcp` are already connected, **but Gemini Web does not automatically attach custom MCP connectors to existing chats or plain prompts**. Open a **new chat** and explicitly invoke **`@Gembridge`** (matching the connector name you configured) in the prompt box, or enable the connector in a Gem, e.g.:
+> `@Gembridge call workspace_spec and files_list to inspect my local workspace`
+> Check Developer Mode's **Event log** tab and `http://127.0.0.1:8787/ui` activity logs to confirm tool calls reach your machine. If reads work while writes fail, verify in `/ui` that your profile is **Power** or **Standard** (not **Read-Only**) and **Pause writes** is OFF.
 
 **Plain-HTTP Gemini Scheduled Tasks (`local-architect` skill)**: Generating `~/.local-agent-gateway/generated/local-architect-skill.md` is a **source-checkout** workflow via `python init.py --workspace /path/to/your/code` (PyPI wheel `gembridge up` does not write `generated/local-architect-skill.md`; you can also copy [`templates/local-architect-skill.tmpl.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/templates/local-architect-skill.tmpl.md) directly). Import it as a skill named `local-architect` and provide your token privately in chat (never inside the skill body).
 
@@ -95,6 +106,8 @@ Switch profiles live in `/ui` or via `TASK_GATEWAY_SECURITY_PROFILE` in `gateway
 - **Extra folders (`@mount`)**: Add additional directories visually in `/ui` or via `TASK_GATEWAY_EXTRA_ROOTS=docs:ro=/path/to/docs;libs:rw=/path/to/libs`, accessible as `@docs/...` and `@libs/...` with per-mount read-only or read-write controls.
 - **Whole-drive access (opt-in, default OFF)**: Disabled by default to prevent accidental full-disk scans. Toggle `TASK_GATEWAY_ALLOW_BROAD_ROOTS` on in `/ui` if you want to mount local drives or select a drive root; the control directory, credential files, and OS core folders (`C:\Windows`, `Program Files`, `/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/System`, `/Library`) remain isolated.
 - **Local Desktop Handoff (opt-in, default OFF)**: Disabled by default (`TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=0`). When explicitly enabled in `/ui` or `gateway.env`, exposes 1 additional tool (`desktop_handoff`, in `power`/`standard` only) for opening safe `http(s)` URLs, opening non-executable workspace files in the default viewer, rate-limited notifications, and clipboard writes. Redacted `clipboard_read` (16 KiB cap) requires a separate opt-in flag (`TASK_GATEWAY_ALLOW_CLIPBOARD_READ=1`).
+- **Optional `[office]` pack (`office_read` / `office_write`)**: Install `gembridge[office]` to read/write `.xlsx` and `.docx` and read `.pdf` with streaming zip-bomb caps, OOXML `.rels` / `[Content_Types].xml` inspection (preserving benign `http`/`https`/`mailto` links), Excel formula/DDE guards, and binary checkpoints. Adds 2 tools in `power`/`standard` (1 read-only tool in `readonly`) while keeping core strictly 2 dependencies.
+- **Local `gateway.env` power tuning**: Optionally configure local-only, append-only `TASK_GATEWAY_EXTRA_PATH` (appended strictly *after* `ctx.bin_dir` and OS system `PATH`, validated against workspace/`@mount`/home/temp/world-writable directories) for user-space CLIs in `shell_exec` and `job_submit(tool="shell")`, plus hard-clamped `TASK_GATEWAY_MAX_READ_LINES` (`100..2000`, default `800`) and `TASK_GATEWAY_MAX_OUTPUT_CHARS` (`4000..80000`, default `32000`).
 - **Emergency pause**: Flip **Pause writes** in `/ui` to reject all remote mutations with `423 Locked` immediately.
 
 ## Local MCP Hub
@@ -132,7 +145,7 @@ GemBridge can aggregate your existing local `stdio` MCP servers behind the same 
 | `gateway/mcp_server.py` | Native MCP Streamable HTTP (`/mcp`), SSE notifications, OAuth 2.1 PKCE/DCR & 2-minute pairing codes |
 | `gateway/mcp_hub.py` | Stdlib `stdio` MCP bridge, editor discovery, 1-click presets, `direct`/`catalog` routing, 48 KB output budget |
 | `gateway/local_ui.py` & `ui_assets/` | Zero-build loopback Local Control Center (`/ui`) with strict proxy `404`, CSRF, and nonce CSP |
-| `gateway/code_tools.py` & `runtime_extras.py` | File patching (EOL/BOM-preserving, rollback-atomic), outlines, checkpoints, persistent process pool |
+| `gateway/code_tools.py`, `office_ops.py`, `vision_bridge.py`, `runtime_extras.py` | EOL/BOM-preserving atomic file patching, optional hardened `[office]` ops, stdlib vision/OS OCR fallback, checkpoints, persistent process pool |
 | `gateway/desktop_bridge.py` | Opt-in local desktop handoff (`open_url`, non-exec `open_file`, rate-limited `notify`, clipboard) |
 | `gateway/cli.py`, `doctor.py`, `service.py`, `task_gateway_ctl.py` | Unified `gembridge` CLI, diagnostics, OS background services, and process-tree supervisor |
 | `gateway/session_sync.py` & `wt.py` | SQLite WAL cross-agent session handoff (`ACTIVE_SESSIONS.md`) and Git worktree manager |
@@ -174,4 +187,4 @@ python verify.py --public-url https://YOUR-PUBLIC-URL
 
 ---
 
-*GemBridge is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Google, Anthropic, or any AI provider.*
+*GemBridge is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Google, Anthropic, Meta, or any AI provider.*

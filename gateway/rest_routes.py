@@ -166,8 +166,8 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             "POST /v1/files/search": "JSON: {pattern, path='.', glob='', max_results=50, output_mode='content', context_lines=0, case_sensitive=true}",
             "POST /v1/files/search_batch": "JSON: {queries:[{type:'search'|'glob'|'outline', ...}], max_total_chars=60000} -> 1..8 concurrent queries in 1 roundtrip",
             "POST /v1/files/outline": "JSON: {path, max_symbols=200} -> zero-dep AST/regex code symbol & heading outline",
-            "POST /v1/files/read": "JSON: {path, start_line=1, end_line=200, line_numbers=false} -> returns has_more & next_start_line (up to 800 lines)",
-            "POST /v1/files/read_batch": "JSON: {items:[{path, start_line=1, end_line=120, line_numbers?}], line_numbers=false} -> read up to 10 slices / 2000 total lines",
+            "POST /v1/files/read": f"JSON: {{path, start_line=1, end_line=200, line_numbers=false}} -> returns has_more & next_start_line (up to {ctx.max_read_lines} lines)",
+            "POST /v1/files/read_batch": f"JSON: {{items:[{{path, start_line=1, end_line=120, line_numbers?}}], line_numbers=false}} -> read up to 10 slices / {ctx.max_batch_read_total_lines} total lines",
             "POST /v1/files/read_image": "JSON: {path} -> read PNG/JPEG/WebP/GIF inside workspace (<=4 MiB, magic-byte verified)",
             "POST /v1/net/local_http": "JSON: {port, path='/', method='GET', headers={}, body=null, timeout_sec=5} -> loopback-only local dev server probe (SSRF-proof)",
             "POST /v1/exec": "Sync allowlisted tool (<=30s): {tool, args:[], cwd='.', timeout_sec=20}",
@@ -175,7 +175,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             "GET /jobs/{job_id}": "Poll live streaming async job status & redacted output (?wait_sec=0..25&stdout_offset=N&stderr_offset=N&tail_chars=N)",
             "GET /v1/checkpoints": "List recent pre-mutation rollback snapshots (?limit=30)",
             "GET /v1/checkpoints/{cp_id}/diff": "Unified redacted diff for a snapshot vs current disk state",
-            "GET /v1/collab/posts": "Read multi-agent collab board posts or threads (?scope=&thread_id=&kind=&since_seq=&limit=&threads_only=)",
+            "GET /v1/collab/posts": "Read multi-agent collab board posts, threads, or blocker inbox (?scope=&thread_id=&kind=&since_seq=&limit=&threads_only=&blockers_only=&include_resolved=)",
             "GET /v1/collab/resume": "Resume bundle: latest handoff, directives, recent posts, active leases, checkpoints & pinned rules (?scope=&thread_id=)",
             "GET /v1/collab/leases": "List active advisory file leases",
         }
@@ -198,7 +198,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                     "POST /v1/checkpoints/{cp_id}/restore": "Atomically roll back files captured in a checkpoint",
                     "POST /jobs": "Async allowlisted job (<=600s, wait_sec 0..25 event-driven): {tool, args:[], cwd='.', timeout_sec=300, wait_sec=0}",
                     "POST /jobs/{job_id}/cancel": "Terminate running async job",
-                    "POST /v1/collab/posts": "Post a handoff/finding/question/claim/done update to the collab board",
+                    "POST /v1/collab/posts": "Post a handoff/finding/question/claim/done/blocked update to the collab board (optional structured gate for blocked/done: {structured:{...}, require_structured=false})",
                     "POST /v1/collab/leases": "Claim advisory file leases: {paths:[...], ttl_sec=600, thread_id='', worktree_path='', note='', takeover=false}",
                     "POST /v1/collab/leases/release": "Release your advisory file leases: {lease_id?, paths?, all_mine?}",
                 }
@@ -228,7 +228,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             mcp_tool_names = mcp_server.list_effective_tool_names(allow_shell=eff_shell, read_only=eff_ro)
         bridged_names = [t["name"] for t in ctx.mcp_hub.list_exposed_tools(read_only=eff_ro)]
         if eff_shell:
-            endpoints["POST /v1/shell"] = "Sync workspace-jailed shell command (<=30s; pure sleep rejected): {command, cwd='.', timeout_sec=20}"
+            endpoints["POST /v1/shell"] = "Sync workspace-jailed shell command (<=30s; pure sleep rejected): {command, cwd='.', timeout_sec=20, compact=false, max_compact_chars=4000}"
             endpoints["POST /v1/procs/start"] = "Start persistent dev server / interactive process: {command, cwd='.', label='', ready_pattern='', wait_port=0, wait_timeout_sec=0}"
             endpoints["POST /v1/procs/read"] = "Read incremental output by monotonic cursor: {proc_id, cursor=0, max_chars=16000, wait_sec=0..25, wait_pattern=''}"
             endpoints["POST /v1/procs/write"] = "Write stdin or send Ctrl+C to a persistent process: {proc_id, input='', send_ctrl_c=false, wait_sec=0..15, wait_pattern=''}"
@@ -238,7 +238,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         if eff_desktop:
             endpoints["POST /v1/desktop/handoff"] = "Opt-in local desktop handoff: {action:'open_url'|'open_file'|'notify'|'clipboard_write'|'clipboard_read', ...}"
         if office_ops.has_office_read_support():
-            endpoints["POST /v1/office/read"] = "Read Office/PDF document (.xlsx, .docx, .pdf; <=20 MiB, redacted): {path, sheet?, cell_range?, start_page?, end_page?, max_chars=32000}"
+            endpoints["POST /v1/office/read"] = f"Read Office/PDF document (.xlsx, .docx, .pdf; <=20 MiB, redacted): {{path, sheet?, cell_range?, start_page?, end_page?, max_chars={ctx.max_output_chars}}}"
         if not eff_ro and office_ops.has_office_write_support():
             endpoints["POST /v1/office/write"] = "Create or edit Office document (.xlsx, .docx; <=10 MiB, atomic + binary checkpoint): {path, create_if_missing=false, ...}"
 
@@ -1690,7 +1690,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 "/v1/office/read",
                 200,
                 {
-                    "path": rel,
+                    "path": ctx.redact(rel),
                     "format": res.get("format"),
                     "bytes": res.get("bytes"),
                     "truncated": bool(res.get("truncated")),
@@ -1754,6 +1754,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
 
             res, advisories = await asyncio.to_thread(_locked_office_write)
             cp_id = res.get("checkpoint_id")
+            safe_rel = ctx.redact(rel)
             audit_event(
                 ctx,
                 ip,
@@ -1761,7 +1762,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 "/v1/office/write",
                 200,
                 {
-                    "path": rel,
+                    "path": safe_rel,
                     "format": res.get("format"),
                     "bytes": res.get("bytes"),
                     "created": bool(res.get("created")),
@@ -1771,8 +1772,8 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 _record_auto_activity,
                 caller,
                 "office_write",
-                rel_paths=[rel],
-                summary=f"office_write {rel} ({res.get('bytes', 0)}B)",
+                rel_paths=[safe_rel],
+                summary=f"office_write {safe_rel} ({res.get('bytes', 0)}B)",
                 ok=True,
                 checkpoint_id=str(cp_id or ""),
             )
@@ -2072,6 +2073,25 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             elapsed = round(time.monotonic() - t0, 2)
             out_s, tr1 = _format_proc_output(ctx, out_b)
             err_s, tr2 = _format_proc_output(ctx, err_b)
+            compact_flag = _parse_bool_flag(body.get("compact"), False)
+            shell_resp: dict[str, Any] = {
+                "ok": rc == 0,
+                "cwd": rel_cwd,
+                "exit_code": rc,
+                "elapsed_sec": elapsed,
+                "truncated": bool(tr1 or tr2),
+                "stdout": out_s,
+                "stderr": err_s,
+            }
+            if compact_flag:
+                max_c = max(300, min(16000, int(body.get("max_compact_chars", MAX_COMPACT_OUTPUT_CHARS) or MAX_COMPACT_OUTPUT_CHARS)))
+                comp = compact_command_output(out_s, err_s, tool="shell", exit_code=rc, max_chars=max_c)
+                shell_resp["stdout"] = comp["summary"]
+                shell_resp["stderr"] = ""
+                shell_resp["compacted"] = comp["compacted"]
+                shell_resp["framework"] = comp["framework"]
+                shell_resp["saved_pct"] = comp["saved_pct"]
+                shell_resp["original_chars"] = comp["original_chars"]
             sanitized_cmd = _sanitize_args_for_audit(ctx, [command])
             audit_event(
                 ctx,
@@ -2095,17 +2115,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 summary=f"shell({rel_cwd}) rc={rc}: {command[:120]}",
                 ok=(rc == 0),
             )
-            return JSONResponse(
-                {
-                    "ok": rc == 0,
-                    "cwd": rel_cwd,
-                    "exit_code": rc,
-                    "elapsed_sec": elapsed,
-                    "truncated": bool(tr1 or tr2),
-                    "stdout": out_s,
-                    "stderr": err_s,
-                }
-            )
+            return JSONResponse(shell_resp)
         except BodyTooLargeError as e:
             return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
         except subprocess.TimeoutExpired as exc:
@@ -3204,6 +3214,16 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             since_seq = int(qp.get("since_seq") or 0)
             limit = int(qp.get("limit") or 30)
             threads_only = _parse_bool_flag(qp.get("threads_only"), False)
+            if _parse_bool_flag(qp.get("blockers_only"), False):
+                include_resolved = _parse_bool_flag(qp.get("include_resolved"), False)
+                res = await asyncio.to_thread(
+                    ctx.collab.blocker_inbox,
+                    scope=scope,
+                    limit=limit,
+                    include_resolved=include_resolved,
+                    principal=principal,
+                )
+                return JSONResponse({"ok": True, **res})
             if threads_only:
                 res = await asyncio.to_thread(
                     ctx.collab.list_threads, scope=scope, limit=limit, principal=principal
@@ -3259,6 +3279,10 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             deny = authorize_node_response(principal, target_node_id)
             if deny is not None:
                 return deny
+            structured = body.get("structured")
+            if structured is not None and not isinstance(structured, dict):
+                return _error_json(ctx, 400, "'structured' must be an object of string fields")
+            require_structured = _parse_bool_flag(body.get("require_structured"), False)
             res = await asyncio.to_thread(
                 ctx.collab.post_message,
                 body=post_body,
@@ -3278,6 +3302,8 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 author_subject=principal.subject if principal else caller.principal_id,
                 author_scope=scope,
                 global_write=bool(principal.global_write) if principal else False,
+                structured=structured,
+                require_structured=require_structured,
             )
             audit_event(
                 ctx,

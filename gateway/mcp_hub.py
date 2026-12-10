@@ -392,6 +392,11 @@ class McpHub:
         self._servers: dict[str, dict[str, Any]] = {}
         self._exposed_index: dict[str, tuple[str, str]] = {}
         self._reverse_exposed_index: dict[tuple[str, str], str] = {}
+        self._tools_generation: int = 0
+        self._prewarm_inflight: bool = False
+        self._prewarm_task: asyncio.Task[Any] | None = None
+        self._prewarm_attempted_at: dict[str, float] = {}
+        self._prewarm_cooldown_sec: float = 300.0
         self._runtimes: dict[str, _ServerRuntime] = {}
         self._hub_jobs: dict[str, _HubJob] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -432,11 +437,67 @@ class McpHub:
         except Exception:
             return None
 
+    def get_tools_generation(self) -> int:
+        """Return monotonic counter incremented whenever exposed bridged tools or config change."""
+        return self._tools_generation
+
+    def _eligible_prewarm_servers_locked(self, now: float, cooldown_sec: float) -> list[str]:
+        out: list[str] = []
+        for name, entry in self._servers.items():
+            if not entry.get("enabled", False) or entry.get("cached_tools"):
+                continue
+            last_try = self._prewarm_attempted_at.get(name)
+            if last_try is not None and (now - last_try) < cooldown_sec:
+                continue
+            out.append(name)
+        return out
+
+    def start_background_prewarm(
+        self,
+        *,
+        timeout_sec: float = 12.0,
+        cooldown_sec: float | None = None,
+    ) -> asyncio.Task[dict[str, Any]] | None:
+        """Start a tracked background prewarm task on the running loop for cold enabled servers (lifespan startup)."""
+        eff_cd = self._prewarm_cooldown_sec if cooldown_sec is None else max(0.0, float(cooldown_sec))
+        now = time.monotonic()
+        with self._config_lock:
+            if self._closed or self._prewarm_inflight:
+                return None
+            if self._prewarm_task is not None and not self._prewarm_task.done():
+                return self._prewarm_task
+            if not self._eligible_prewarm_servers_locked(now, eff_cd):
+                return None
+        try:
+            loop = asyncio.get_running_loop()
+            self._loop = loop
+        except RuntimeError:
+            return None
+        task: asyncio.Task[dict[str, Any]] = loop.create_task(
+            self.prewarm_unprobed_servers(timeout_sec=timeout_sec, cooldown_sec=eff_cd),
+            name="mcp-hub-prewarm",
+        )
+        self._prewarm_task = task
+
+        def _cleanup(fut: asyncio.Task[dict[str, Any]]) -> None:
+            if self._prewarm_task is fut:
+                self._prewarm_task = None
+            try:
+                if not fut.cancelled():
+                    fut.exception()
+            except Exception:
+                pass
+
+        task.add_done_callback(_cleanup)
+        return task
+
     def set_on_tools_changed(self, callback: Callable[[], Any] | None) -> None:
         """Register or clear the callback fired whenever bridged tool metadata changes."""
         self._on_tools_changed = callback
 
     def _emit_tools_changed(self) -> None:
+        with self._config_lock:
+            self._tools_generation += 1
         cb = self._on_tools_changed
         if cb is None:
             return
@@ -504,6 +565,10 @@ class McpHub:
                 reverse[(name, raw_tname)] = exposed
         self._exposed_index = index
         self._reverse_exposed_index = reverse
+        self._tools_generation += 1
+        stale_attempted = [n for n in self._prewarm_attempted_at if n not in self._servers]
+        for n in stale_attempted:
+            self._prewarm_attempted_at.pop(n, None)
 
     def _get_runtime(self, name: str) -> _ServerRuntime:
         rt = self._runtimes.get(name)
@@ -1976,9 +2041,14 @@ class McpHub:
             return True
 
     async def close_all(self) -> None:
-        """Shut down idle reaper and all running bridged child processes cleanly."""
+        """Shut down idle reaper, any prewarm task, and all running bridged child processes cleanly."""
         self._capture_loop()
         self._closed = True
+        prewarm = self._prewarm_task
+        self._prewarm_task = None
+        if prewarm is not None and not prewarm.done():
+            prewarm.cancel()
+            await asyncio.gather(prewarm, return_exceptions=True)
         reaper = self._reaper_task
         self._reaper_task = None
         if reaper is not None and not reaper.done():
@@ -2539,6 +2609,31 @@ class McpHub:
                 "error": err_text,
                 "stderr_tail": rt.get_stderr_tail() if rt else "",
             }
+
+    async def prewarm_unprobed_servers(
+        self,
+        *,
+        timeout_sec: float = 12.0,
+        cooldown_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Asynchronously pre-discover tool schemas for cold enabled servers with per-server cooldown."""
+        self._capture_loop()
+        eff_cd = self._prewarm_cooldown_sec if cooldown_sec is None else max(0.0, float(cooldown_sec))
+        now = time.monotonic()
+        with self._config_lock:
+            if self._closed or self._prewarm_inflight:
+                return {"ok": True, "prewarmed": 0, "inflight": self._prewarm_inflight}
+            cold_names = self._eligible_prewarm_servers_locked(now, eff_cd)
+            if not cold_names:
+                return {"ok": True, "prewarmed": 0, "skipped_cached": True}
+            for srv_name in cold_names:
+                self._prewarm_attempted_at[srv_name] = now
+            self._prewarm_inflight = True
+        try:
+            return await self.probe_servers(cold_names, concurrency=2, timeout_sec=timeout_sec)
+        finally:
+            with self._config_lock:
+                self._prewarm_inflight = False
 
     async def probe_servers(
         self,

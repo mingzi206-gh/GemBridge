@@ -194,6 +194,7 @@ def create_app(
         allow_shell=ctx.runtime.is_allow_shell(),
         read_only=ctx.runtime.is_read_only(),
         get_runtime_state=functools.partial(ui_bridge._get_mcp_runtime_state, ctx),
+        get_capability_state=functools.partial(ui_bridge._get_mcp_capability_state, ctx),
         mcp_hub=ctx.mcp_hub,
         shutdown_event=ctx.shutdown_event,
         notification_hub=ctx.notify_hub,
@@ -212,10 +213,18 @@ def create_app(
             if ctx.node_registry.has_registered_remote_nodes():
                 node_router.assert_single_worker_hub()
             ctx.node_registry.start_background_flush()
+        start_prewarm_fn = getattr(ctx.mcp_hub, "start_background_prewarm", None)
+        prewarm_task = start_prewarm_fn() if callable(start_prewarm_fn) else None
         try:
             yield
         finally:
             ctx.shutdown_event.set()
+            if prewarm_task is not None and not prewarm_task.done():
+                prewarm_task.cancel()
+                try:
+                    await prewarm_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             ctx.notify_hub.close_all()
             if ctx.node_broker is not None:
                 await ctx.node_broker.close()

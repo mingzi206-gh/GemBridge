@@ -186,6 +186,7 @@ class CheckpointStore:
         self._path_validator = path_validator
         self._sensitive_filter = sensitive_filter
         self._lock = threading.Lock()
+        self._meta_index: dict[str, tuple[float, int]] | None = None
         self.root_dir.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
             try:
@@ -228,18 +229,34 @@ class CheckpointStore:
 
     def _prune_locked(self, keep_id: str = "") -> None:
         if not self.root_dir.is_dir():
+            self._meta_index = {}
             return
+        idx_map = self._meta_index
+        if idx_map is None:
+            idx_map = {}
+            self._meta_index = idx_map
         records: list[tuple[float, str, int, Path]] = []
+        present: set[str] = set()
         for child in self.root_dir.iterdir():
             if not child.is_dir():
                 continue
-            meta = self._read_meta(child)
-            if meta is None:
-                shutil.rmtree(child, ignore_errors=True)
-                continue
-            created_at = float(meta.get("created_at", 0.0) or 0.0)
-            size = int(meta.get("total_bytes", 0) or 0)
-            records.append((created_at, child.name, size, child))
+            cn = child.name
+            present.add(cn)
+            ce = idx_map.get(cn)
+            if ce is not None and (child / "meta.json").is_file():
+                created_at, size = ce
+            else:
+                meta = self._read_meta(child)
+                if meta is None:
+                    shutil.rmtree(child, ignore_errors=True)
+                    idx_map.pop(cn, None)
+                    continue
+                created_at = float(meta.get("created_at", 0.0) or 0.0)
+                size = int(meta.get("total_bytes", 0) or 0)
+                idx_map[cn] = (created_at, size)
+            records.append((created_at, cn, size, child))
+        for k in [k for k in idx_map if k not in present]:
+            idx_map.pop(k, None)
 
         # Sort oldest first so we evict oldest beyond max_entries or max_total_bytes
         records.sort(key=lambda r: (r[0], r[1]))
@@ -255,6 +272,8 @@ class CheckpointStore:
             if cid == keep_id and len(remaining) == 1:
                 break
             shutil.rmtree(path, ignore_errors=True)
+            if self._meta_index is not None:
+                self._meta_index.pop(cid, None)
             total_bytes -= sz
             remaining.pop(idx)
 
@@ -293,7 +312,7 @@ class CheckpointStore:
                 except OSError:
                     pass
 
-            def _snapshot_regular_file(abs_p: Path, disp: str, kind: str) -> None:
+            def _snapshot_regular_file(abs_p: Path, disp: str, kind: str, pre_raw: bytes | None = None) -> None:
                 nonlocal budget_remaining, total_bytes, any_truncated, file_idx
                 norm = os.path.normcase(str(abs_p))
                 if norm in seen_paths:
@@ -302,28 +321,22 @@ class CheckpointStore:
                 if len(entries) >= max_files_per_cp:
                     any_truncated = True
                     return
-                try:
-                    st = os.lstat(abs_p)
-                    size = int(st.st_size)
-                except OSError:
-                    return
-                if size > budget_remaining:
-                    any_truncated = True
-                    entries.append(
-                        {
-                            "abs_path": str(abs_p),
-                            "display_path": disp,
-                            "kind": kind,
-                            "backup_rel": "",
-                            "size": size,
-                            "truncated": True,
-                        }
-                    )
-                    return
-                try:
-                    raw = abs_p.read_bytes()
-                except OSError:
-                    return
+                if pre_raw is not None:
+                    raw = pre_raw
+                else:
+                    try:
+                        st = os.lstat(abs_p)
+                        size = int(st.st_size)
+                    except OSError:
+                        return
+                    if size > budget_remaining:
+                        any_truncated = True
+                        entries.append({"abs_path": str(abs_p), "display_path": disp, "kind": kind, "backup_rel": "", "size": size, "truncated": True})
+                        return
+                    try:
+                        raw = abs_p.read_bytes()
+                    except OSError:
+                        return
                 if len(raw) > budget_remaining:
                     any_truncated = True
                     entries.append(
@@ -340,7 +353,11 @@ class CheckpointStore:
                 files_dir.mkdir(parents=True, exist_ok=True)
                 rel_name = f"files/{file_idx:04d}.bin"
                 file_idx += 1
-                _atomic_write_bytes(cp_dir / rel_name, raw, private_posix=True)
+                blob_p = cp_dir / rel_name
+                if os.name != "nt":
+                    _atomic_write_bytes(blob_p, raw, private_posix=True)
+                else:
+                    blob_p.write_bytes(raw)
                 budget_remaining -= len(raw)
                 total_bytes += len(raw)
                 entries.append(
@@ -356,8 +373,12 @@ class CheckpointStore:
 
             try:
                 for item in targets:
+                    pre_b: bytes | None = None
                     if isinstance(item, tuple):
-                        raw_p, disp_raw = item
+                        raw_p = item[0]
+                        disp_raw = item[1] if len(item) > 1 else ""
+                        if len(item) > 2 and isinstance(item[2], (bytes, bytearray)):
+                            pre_b = bytes(item[2])
                         abs_p = Path(raw_p)
                         disp = str(disp_raw or abs_p.name)
                     else:
@@ -385,8 +406,8 @@ class CheckpointStore:
                                     "truncated": False,
                                 }
                             )
-                    elif abs_p.is_file():
-                        _snapshot_regular_file(abs_p, disp, "modified")
+                    elif pre_b is not None or abs_p.is_file():
+                        _snapshot_regular_file(abs_p, disp, "modified", pre_b)
                     elif abs_p.is_dir():
                         snap_count_before = len(entries)
                         for root_s, dirnames, filenames in os.walk(abs_p, followlinks=False):
@@ -454,6 +475,8 @@ class CheckpointStore:
                     json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"),
                     private_posix=True,
                 )
+                if self._meta_index is not None:
+                    self._meta_index[cp_id] = (created_at, total_bytes)
                 self._prune_locked(keep_id=cp_id)
                 return self._summarize(meta)
             except Exception:

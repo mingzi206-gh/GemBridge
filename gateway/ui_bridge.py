@@ -616,6 +616,38 @@ def _detect_external_memory_servers(ctx: GatewayContext) -> list[str]:
     return []
 
 
+def _get_mcp_capability_state(ctx: GatewayContext) -> dict[str, Any]:
+    """Lightweight O(1) runtime capability snapshot (no collab.db/subprocess I/O) for hot MCP paths."""
+    snap = ctx.runtime.snapshot()
+    eff_ro = bool(snap["read_only"])
+    eff_shell = bool(snap["allow_shell"]) and not eff_ro
+    eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
+    eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
+    allowed = (
+        ["git", "rg", "session_sync", "wt"]
+        if eff_ro
+        else [
+            "git", "rg", "pytest", "python_check", "npm_test", "bun_test",
+            "go_test", "cargo_check", "session_sync", "wt",
+        ] + (["shell"] if eff_shell else [])
+    )
+    return {
+        "workspace_root": snap["workspace_root"],
+        "public_url": snap["public_url"],
+        "allow_shell": eff_shell,
+        "read_only": eff_ro,
+        "writes_paused": ctx.is_writes_paused(),
+        "allow_desktop_handoff": eff_desktop,
+        "allow_clipboard_read": eff_clip_read,
+        "builtin_memory_enabled": bool(snap.get("builtin_memory_enabled", True)),
+        "allowed_tools": allowed,
+        "setup_required": bool(snap["setup_required"]),
+        "max_read_lines": ctx.max_read_lines,
+        "max_batch_read_total_lines": ctx.max_batch_read_total_lines,
+        "max_output_chars": ctx.max_output_chars,
+    }
+
+
 def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
     snap = ctx.runtime.snapshot()
     eff_ro = bool(snap["read_only"])
@@ -652,6 +684,9 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
         "os": sys.platform,
         "allowed_tools": allowed,
         "setup_required": bool(snap["setup_required"]),
+        "max_read_lines": ctx.max_read_lines,
+        "max_batch_read_total_lines": ctx.max_batch_read_total_lines,
+        "max_output_chars": ctx.max_output_chars,
     }
 
 

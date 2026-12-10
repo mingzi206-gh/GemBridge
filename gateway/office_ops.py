@@ -15,6 +15,7 @@ Responsibilities:
 from __future__ import annotations
 
 import datetime
+import errno
 import importlib
 import importlib.util
 import io
@@ -25,6 +26,7 @@ import re
 import secrets
 import stat
 from typing import Any, Callable
+import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
@@ -62,16 +64,20 @@ MAX_OFFICE_ZIP_ENTRIES = 2000
 MAX_OFFICE_ZIP_READ_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
 MAX_OFFICE_ZIP_WRITE_UNCOMPRESSED_BYTES = 20 * 1024 * 1024
 MAX_OFFICE_ZIP_UNCOMPRESSED_BYTES = MAX_OFFICE_ZIP_READ_UNCOMPRESSED_BYTES
+_OOXML_META_XML_MAX_BYTES = 2 * 1024 * 1024
 _ZIP_STREAM_CHUNK_BYTES = 64 * 1024
 _EXCEL_MAX_ROWS = 1_048_576
 _EXCEL_MAX_COLS = 16_384
+_EXCEL_MAX_SHEET_NAME_CHARS = 31
 _EXCEL_MAX_CELLS_UPDATED = 50_000
 _DOCX_MAX_TABLE_ROWS = 2000
 _DOCX_MAX_TABLE_COLS = 200
 _DOCX_MAX_TABLE_CELLS = 10_000
 _DOCX_MAX_OPS = 500
 _DOCX_MAX_REPLACE_TEXT_GROWTH_CHARS = 2 * 1024 * 1024
-_EXCEL_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_EXCEL_FORMULA_CHARS = frozenset({"=", "+", "-", "@"})
+_OOXML_FORBIDDEN_FILES = ("vbaproject.bin", "vbadata.xml")
+_OOXML_FORBIDDEN_DIRS = ("macrosheets/", "activex/", "embeddings/", "externallinks/")
 _ALLOWED_OOXML_HYPERLINK_REL_TYPES: frozenset[str] = frozenset(
     {
         "http://schemas.openxmlformats.org/officedocument/2006/relationships/hyperlink",
@@ -201,49 +207,39 @@ def get_office_capabilities() -> dict[str, Any]:
     }
 
 
-def _require_openpyxl() -> Any:
-    if not has_openpyxl():
+_FORMAT_DEPS: dict[str, tuple[str, str, str, Callable[[], bool]]] = {
+    ".xlsx": ("openpyxl", "openpyxl", "openpyxl>=3.1", has_openpyxl),
+    ".docx": ("docx", "python-docx", "python-docx>=1.1", has_docx),
+    ".pdf": ("pypdf", "pypdf", "pypdf>=4.0", has_pypdf),
+}
+
+
+def _require_module(ext: str) -> Any:
+    mod_name, pkg_label, spec_hint, probe_fn = _FORMAT_DEPS[ext]
+    if not probe_fn():
         raise OfficeDependencyError(
-            "Optional dependency 'openpyxl' is not installed (required for .xlsx support)",
-            hint=office_install_hint("openpyxl>=3.1"),
+            f"Optional dependency '{pkg_label}' is not installed (required for {ext} support)",
+            hint=office_install_hint(spec_hint),
         )
     try:
-        return importlib.import_module("openpyxl")
+        return importlib.import_module(mod_name)
     except ImportError as exc:
         raise OfficeDependencyError(
-            "Optional dependency 'openpyxl' is not installed (required for .xlsx support)",
-            hint=office_install_hint("openpyxl>=3.1"),
+            f"Optional dependency '{pkg_label}' is not installed (required for {ext} support)",
+            hint=office_install_hint(spec_hint),
         ) from exc
+
+
+def _require_openpyxl() -> Any:
+    return _require_module(".xlsx")
 
 
 def _require_docx() -> Any:
-    if not has_docx():
-        raise OfficeDependencyError(
-            "Optional dependency 'python-docx' is not installed (required for .docx support)",
-            hint=office_install_hint("python-docx>=1.1"),
-        )
-    try:
-        return importlib.import_module("docx")
-    except ImportError as exc:
-        raise OfficeDependencyError(
-            "Optional dependency 'python-docx' is not installed (required for .docx support)",
-            hint=office_install_hint("python-docx>=1.1"),
-        ) from exc
+    return _require_module(".docx")
 
 
 def _require_pypdf() -> Any:
-    if not has_pypdf():
-        raise OfficeDependencyError(
-            "Optional dependency 'pypdf' is not installed (required for .pdf support)",
-            hint=office_install_hint("pypdf>=4.0"),
-        )
-    try:
-        return importlib.import_module("pypdf")
-    except ImportError as exc:
-        raise OfficeDependencyError(
-            "Optional dependency 'pypdf' is not installed (required for .pdf support)",
-            hint=office_install_hint("pypdf>=4.0"),
-        ) from exc
+    return _require_module(".pdf")
 
 
 def validate_office_extension(raw_suffix: str, *, for_write: bool = False) -> str:
@@ -279,20 +275,14 @@ def validate_office_extension(raw_suffix: str, *, for_write: bool = False) -> st
 
 
 def ensure_format_dependency(ext: str) -> None:
-    if ext == ".xlsx" and not has_openpyxl():
+    dep = _FORMAT_DEPS.get(ext)
+    if dep is None:
+        return
+    _, pkg_label, spec_hint, probe_fn = dep
+    if not probe_fn():
         raise OfficeDependencyError(
-            "Optional dependency 'openpyxl' is not installed (required for .xlsx support)",
-            hint=office_install_hint("openpyxl>=3.1"),
-        )
-    if ext == ".docx" and not has_docx():
-        raise OfficeDependencyError(
-            "Optional dependency 'python-docx' is not installed (required for .docx support)",
-            hint=office_install_hint("python-docx>=1.1"),
-        )
-    if ext == ".pdf" and not has_pypdf():
-        raise OfficeDependencyError(
-            "Optional dependency 'pypdf' is not installed (required for .pdf support)",
-            hint=office_install_hint("pypdf>=4.0"),
+            f"Optional dependency '{pkg_label}' is not installed (required for {ext} support)",
+            hint=office_install_hint(spec_hint),
         )
 
 
@@ -321,8 +311,6 @@ def _read_bounded_office_bytes(path: Path, *, max_bytes: int, label: str) -> byt
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"Path not found: {label}") from exc
     except OSError as exc:
-        import errno
-
         if exc.errno in (getattr(errno, "ELOOP", 62), getattr(errno, "EACCES", 13), getattr(errno, "EPERM", 1)):
             if _is_link_or_junction(path):
                 raise PermissionError(f"Refusing symlink or junction path: {label}") from exc
@@ -415,12 +403,25 @@ def _validate_ooxml_rels(rels_bytes: bytes, ext: str) -> None:
         )
 
     for el in root.iter():
-        attrs = {k.rsplit("}", 1)[-1].lower(): v for k, v in el.attrib.items()}
+        attrs: dict[str, str] = {}
+        for k, v in el.attrib.items():
+            local_k = k.rsplit("}", 1)[-1].lower()
+            if local_k in attrs:
+                raise OfficeValidationError(
+                    f"Duplicate/ambiguous OOXML relationship attribute ({local_k}) detected inside {ext} archive and blocked for security",
+                    hint=f"Verify the {ext} archive has clean OOXML relationship metadata.",
+                )
+            attrs[local_k] = v
         rel_type_low = (attrs.get("type") or "").strip().lower()
         if "vbaproject" in rel_type_low:
             raise OfficeValidationError(
                 f"Embedded VBA macro relationship/content-type detected inside {ext} archive and blocked for security",
                 hint="Strip macros and save as a clean macro-free .xlsx or .docx file.",
+            )
+        if any(tok in rel_type_low for tok in ("externallink", "macrosheet", "attachedtemplate")):
+            raise OfficeValidationError(
+                f"Active/external OOXML relationship type detected inside {ext} archive and blocked for security",
+                hint="Remove macros, external links, or remote templates from the document.",
             )
         target_mode = (attrs.get("targetmode") or "").strip().lower()
         raw_target = attrs.get("target") or ""
@@ -445,6 +446,36 @@ def _validate_ooxml_rels(rels_bytes: bytes, ext: str) -> None:
             f"External OOXML relationship target (TargetMode='External') detected inside {ext} archive and blocked for security",
             hint="Remove external templates, links, media, or non-HTTP(S)/mailto targets from the document.",
         )
+
+
+def _validate_ooxml_content_types(ct_bytes: bytes, ext: str) -> None:
+    try:
+        root = ET.fromstring(ct_bytes)
+    except (ET.ParseError, UnicodeError, ValueError) as exc:
+        raise OfficeValidationError(
+            f"Malformed OOXML [Content_Types].xml inside {ext} archive: {exc}",
+            hint=f"Verify the {ext} archive has valid OOXML content types metadata.",
+        ) from exc
+
+    if root.tag.rsplit("}", 1)[-1] != "Types":
+        raise OfficeValidationError(
+            f"Invalid OOXML [Content_Types].xml root element inside {ext} archive",
+            hint=f"Verify the {ext} archive has valid OOXML content types metadata.",
+        )
+
+    for el in root.iter():
+        for attr_name, attr_val in el.attrib.items():
+            local_name = attr_name.rsplit("}", 1)[-1].lower()
+            if local_name == "contenttype":
+                val_low = (attr_val or "").strip().lower()
+                if any(
+                    tok in val_low
+                    for tok in ("vbaproject", "vbadata", "externallink", "activex", "macrosheet", "macroenabled")
+                ):
+                    raise OfficeValidationError(
+                        f"Active/macro OOXML content type detected inside {ext} archive and blocked for security",
+                        hint="Strip macros, ActiveX controls, or external links and save as a clean document.",
+                    )
 
 
 def _validate_magic_and_archive(
@@ -489,16 +520,17 @@ def _validate_magic_and_archive(
                     f"Encrypted {ext} archive entries are not supported",
                     hint=f"Provide an unencrypted {ext} document.",
                 )
-            if fname_low == "vbaproject.bin" or fname_low.endswith("/vbaproject.bin"):
-                raise OfficeValidationError(
-                    f"Embedded VBA macro payload (vbaProject.bin) detected inside {ext} archive and blocked for security",
-                    hint="Strip macros and save as a clean macro-free .xlsx or .docx file.",
-                )
-            for forbidden_dir in ("macrosheets/", "activex/", "embeddings/"):
+            for forbidden_file in _OOXML_FORBIDDEN_FILES:
+                if fname_low == forbidden_file or fname_low.endswith(f"/{forbidden_file}"):
+                    raise OfficeValidationError(
+                        f"Embedded VBA macro payload ({forbidden_file}) detected inside {ext} archive and blocked for security",
+                        hint="Strip macros and save as a clean macro-free .xlsx or .docx file.",
+                    )
+            for forbidden_dir in _OOXML_FORBIDDEN_DIRS:
                 if fname_low.startswith(forbidden_dir) or f"/{forbidden_dir}" in fname_low:
                     raise OfficeValidationError(
                         f"Active/embedded OOXML payload ({forbidden_dir.rstrip('/')}) detected inside {ext} archive and blocked for security",
-                        hint=f"Remove embedded OLE objects, ActiveX controls, or macro sheets and save as a clean {ext} file.",
+                        hint=f"Remove embedded OLE objects, ActiveX controls, external links, or macro sheets and save as a clean {ext} file.",
                     )
             declared_total += max(0, int(zinfo.file_size))
             if declared_total > max_uncompressed_bytes:
@@ -514,10 +546,13 @@ def _validate_magic_and_archive(
                 continue
             fname_low = zinfo.filename.replace("\\", "/").lstrip("/").lower()
             is_rels = fname_low.endswith(".rels")
+            is_content_types = fname_low == "[content_types].xml"
+            collect_meta = is_rels or is_content_types
+            meta_chunks: list[bytes] | None = [] if collect_meta else None
+            meta_size = 0
             is_xml: bool | None = True if (is_rels or fname_low.endswith(".xml")) else None
             first_chunk = True
             tail = b""
-            rels_chunks: list[bytes] | None = [] if is_rels else None
             try:
                 with zf.open(zinfo, "r") as entry_fp:
                     while True:
@@ -531,8 +566,13 @@ def _validate_magic_and_archive(
                                 f"{max_mib} MiB limit (zip bomb blocked)",
                                 hint="Archive decompression ratio exceeded safety guardrails.",
                             )
-                        if rels_chunks is not None:
-                            rels_chunks.append(chunk)
+                        if meta_chunks is not None:
+                            meta_size += len(chunk)
+                            if meta_size > _OOXML_META_XML_MAX_BYTES:
+                                raise OfficePayloadTooLargeError(
+                                    f"OOXML metadata member ({zinfo.filename}) exceeds {_OOXML_META_XML_MAX_BYTES // (1024 * 1024)} MiB limit"
+                                )
+                            meta_chunks.append(chunk)
                         if is_xml is None:
                             is_xml = _classify_xml_stream_chunk(chunk, is_first_chunk=first_chunk)
                         first_chunk = False
@@ -549,8 +589,12 @@ def _validate_magic_and_archive(
                                     hint="Strip macros and save as a clean macro-free .xlsx or .docx file.",
                                 )
                             tail = probe[-96:]
-                if rels_chunks is not None:
-                    _validate_ooxml_rels(b"".join(rels_chunks), ext)
+                if meta_chunks is not None:
+                    meta_bytes = b"".join(meta_chunks)
+                    if is_rels:
+                        _validate_ooxml_rels(meta_bytes, ext)
+                    else:
+                        _validate_ooxml_content_types(meta_bytes, ext)
             except OfficeError:
                 raise
             except Exception as exc:
@@ -730,43 +774,61 @@ def _read_xlsx_bytes(
                 max_col=eff_max_col,
                 values_only=True,
             )
-            for raw_row in row_iter:
+            row_cap: int | None = None
+            col_cap: int | None = None
+            trim_trailing_nones = False
+        else:
+            sheet_max_col = ws.max_column if isinstance(ws.max_column, int) and ws.max_column > 0 else None
+            if sheet_max_col is not None:
+                if sheet_max_col > max_cols:
+                    eff_max_col = max_cols
+                    truncated = True
+                else:
+                    eff_max_col = sheet_max_col
+                col_cap = None
+                trim_trailing_nones = False
+            else:
+                eff_max_col = max_cols + 1
+                col_cap = max_cols
+                trim_trailing_nones = True
+            row_iter = ws.iter_rows(
+                min_row=1,
+                max_row=max_rows + 1,
+                min_col=1,
+                max_col=eff_max_col,
+                values_only=True,
+            )
+            row_cap = max_rows
+
+        for r_idx, raw_row in enumerate(row_iter):
+            if (row_cap is not None and r_idx >= row_cap) or used_chars >= char_limit:
+                truncated = True
+                break
+            row_seq: list[Any] | tuple[Any, ...] = raw_row
+            if col_cap is not None and len(row_seq) > col_cap:
+                if any(v is not None for v in row_seq[col_cap:]):
+                    truncated = True
+                row_seq = row_seq[:col_cap]
+            if trim_trailing_nones:
+                end = len(row_seq)
+                while end > 0 and row_seq[end - 1] is None:
+                    end -= 1
+                row_seq = row_seq[:end]
+            norm_row: list[Any] = []
+            for cell_val in row_seq:
                 if used_chars >= char_limit:
                     truncated = True
                     break
-                norm_row: list[Any] = []
-                for cell_val in raw_row:
-                    rem = max(0, char_limit - used_chars)
-                    norm_v, cost, cell_trunc = _normalize_cell_value(cell_val, redact_fn, rem)
-                    norm_row.append(norm_v)
-                    used_chars += cost
-                    if cell_trunc:
-                        truncated = True
-                        break
-                rows_out.append(norm_row)
-                if truncated and used_chars >= char_limit:
-                    break
-        else:
-            for r_idx, raw_row in enumerate(ws.iter_rows(values_only=True)):
-                if r_idx >= max_rows or used_chars >= char_limit:
+                rem = char_limit - used_chars
+                norm_v, cost, cell_trunc = _normalize_cell_value(cell_val, redact_fn, rem)
+                norm_row.append(norm_v)
+                used_chars += cost
+                if cell_trunc:
                     truncated = True
                     break
-                row_seq = list(raw_row)
-                if len(row_seq) > max_cols:
-                    row_seq = row_seq[:max_cols]
-                    truncated = True
-                norm_row = []
-                for cell_val in row_seq:
-                    rem = max(0, char_limit - used_chars)
-                    norm_v, cost, cell_trunc = _normalize_cell_value(cell_val, redact_fn, rem)
-                    norm_row.append(norm_v)
-                    used_chars += cost
-                    if cell_trunc:
-                        truncated = True
-                        break
-                rows_out.append(norm_row)
-                if truncated and used_chars >= char_limit:
-                    break
+            rows_out.append(norm_row)
+            if truncated and used_chars >= char_limit:
+                break
 
         return {
             "ok": True,
@@ -938,7 +1000,7 @@ def _read_pdf_bytes(
 
     if start_page > total_pages:
         raise OfficeValidationError(
-            f"'start_page' ({start_page}) exceeds total_pages ({total_pages}) in {rel_path}"
+            f"'start_page' ({start_page}) exceeds total_pages ({total_pages}) in {redact_fn(rel_path)}"
         )
 
     truncated = False
@@ -1016,11 +1078,24 @@ def read_office_document(
     return _read_pdf_bytes(raw, rel_path, params, redact_fn=redact_fn, char_limit=char_limit)
 
 
+def _has_dangerous_excel_prefix(val: str) -> bool:
+    if not val:
+        return False
+    if ord(val[0]) < 0x20:
+        return True
+    norm = unicodedata.normalize("NFKC", val)
+    for ch in norm:
+        if ch.isspace() or unicodedata.category(ch) in ("Cf", "Cc", "Zs", "Zl", "Zp"):
+            continue
+        return ch in _EXCEL_FORMULA_CHARS
+    return False
+
+
 def _validate_write_scalar(val: Any) -> Any:
     if isinstance(val, str):
-        if val and val[0] in _EXCEL_FORMULA_PREFIXES:
+        if _has_dangerous_excel_prefix(val):
             raise OfficeValidationError(
-                "Excel formula/DDE-like string values starting with '=', '+', '-', '@', '\\t', or '\\r' are blocked for security",
+                "Excel formula/DDE-like string values starting with control chars or '=', '+', '-', '@' are blocked for security",
                 hint="Pass numeric literals as numbers (e.g. -42) or prefix text with a safe label.",
             )
         return val
@@ -1048,6 +1123,15 @@ def _apply_xlsx_edits(
     values_mat = params.get("values")
     append_rows = params.get("append_rows")
     req_sheet = str(params.get("sheet") or "").strip()
+    if req_sheet:
+        if len(req_sheet) > _EXCEL_MAX_SHEET_NAME_CHARS:
+            raise OfficeValidationError(
+                f"Excel worksheet title exceeds {_EXCEL_MAX_SHEET_NAME_CHARS} character limit"
+            )
+        if _has_dangerous_excel_prefix(req_sheet):
+            raise OfficeValidationError(
+                "Excel worksheet titles starting with control chars or '=', '+', '-', '@' are blocked for security"
+            )
     create_sheet = _parse_bool(params.get("create_sheet"), False, "create_sheet")
 
     has_edits = (
@@ -1144,7 +1228,7 @@ def _apply_xlsx_edits(
                 raise OfficeValidationError(
                     f"'values' matrix starting at ({start_row}, {start_col}) exceeds Excel worksheet limits"
                 )
-            planned_val_cells = sum(len(r) for r in values_mat)
+            planned_val_cells = sum(max(1, len(r)) for r in values_mat)
             if cells_updated + planned_val_cells > _EXCEL_MAX_CELLS_UPDATED:
                 raise OfficePayloadTooLargeError(
                     f"Excel write exceeds {_EXCEL_MAX_CELLS_UPDATED} cell update limit",
@@ -1152,12 +1236,19 @@ def _apply_xlsx_edits(
                 )
 
             for r_off, row_vals in enumerate(values_mat):
+                if not row_vals:
+                    _charge_xlsx_cells(1)
+                    continue
                 for c_off, val in enumerate(row_vals):
                     ws.cell(row=start_row + r_off, column=start_col + c_off, value=_validate_write_scalar(val))
                     _charge_xlsx_cells(1)
 
         if isinstance(append_rows, list) and append_rows:
-            planned_app_cells = sum(len(r) for r in append_rows)
+            if (ws.max_row or 0) + len(append_rows) > _EXCEL_MAX_ROWS:
+                raise OfficeValidationError(
+                    f"'append_rows' would exceed Excel maximum row limit ({_EXCEL_MAX_ROWS})"
+                )
+            planned_app_cells = sum(max(1, len(r)) for r in append_rows)
             if cells_updated + planned_app_cells > _EXCEL_MAX_CELLS_UPDATED:
                 raise OfficePayloadTooLargeError(
                     f"Excel write exceeds {_EXCEL_MAX_CELLS_UPDATED} cell update limit",
@@ -1172,7 +1263,7 @@ def _apply_xlsx_edits(
                 except ValueError as exc:
                     raise OfficeValidationError(f"Failed appending row to worksheet: {exc}") from exc
                 rows_appended += 1
-                _charge_xlsx_cells(len(clean_row))
+                _charge_xlsx_cells(max(1, len(clean_row)))
 
         out_buf = io.BytesIO()
         wb.save(out_buf)
@@ -1489,11 +1580,11 @@ def write_office_document(
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        if os.name != "nt" and orig_mode is not None:
-            try:
-                os.chmod(tmp_path, orig_mode)
-            except OSError:
-                pass
+            if os.name != "nt" and orig_mode is not None and hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(fh.fileno(), orig_mode)
+                except OSError:
+                    pass
         if _is_link_or_junction(resolved) or (resolved.exists() and resolved.is_dir()):
             raise PermissionError(f"Target path changed unexpectedly before atomic swap: {rel_path}")
         cp_id = checkpoint_fn() if checkpoint_fn is not None else None

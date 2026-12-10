@@ -989,8 +989,85 @@ def find_executable_safe(
     return None
 
 
+_RG_DISCOVERY_LOCK = threading.Lock()
+_RG_DISCOVERY_CACHE: dict[tuple[str, ...], str] = {}
+
+
+def clear_rg_discovery_cache() -> None:
+    """Clear cached ripgrep binary resolution (used by tests or PATH updates)."""
+    with _RG_DISCOVERY_LOCK:
+        _RG_DISCOVERY_CACHE.clear()
+
+
+def _iter_common_rg_fallbacks():
+    """Yield explicit non-wildcard local ripgrep (`rg` / `rg.exe`) install locations."""
+    home = Path.home()
+    if os.name != "nt":
+        for cand in (
+            home / ".local/bin/rg",
+            home / ".cargo/bin/rg",
+            Path("/opt/homebrew/bin/rg"),
+            Path("/usr/local/bin/rg"),
+            Path("/usr/bin/rg"),
+        ):
+            yield cand
+        return
+
+    la = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData/Local"))
+    pf = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+    pd = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
+    vsc_sub = Path("resources/app/node_modules/@vscode/ripgrep/bin/rg.exe")
+
+    for fixed in (
+        home / ".local/bin/rg.exe",
+        home / ".cargo/bin/rg.exe",
+        pd / "chocolatey/bin/rg.exe",
+        pf / "ripgrep/rg.exe",
+        pf / "Git/usr/bin/rg.exe",
+        pf / "Git/mingw64/bin/rg.exe",
+        pf / "Microsoft VS Code" / vsc_sub,
+        pf / "Cursor" / vsc_sub,
+        la / "Programs/Git/usr/bin/rg.exe",
+        la / "Programs/Git/mingw64/bin/rg.exe",
+        la / "Programs/Microsoft VS Code" / vsc_sub,
+        la / "Programs/Microsoft VS Code Insiders" / vsc_sub,
+        la / "Programs/Cursor" / vsc_sub,
+    ):
+        yield fixed
+
+
 def find_real_rg(shim_dir: Path | None = None) -> str | None:
     """Locate the real ripgrep binary while strictly skipping our own shim_dir/binary."""
+    cache_key = (
+        str(shim_dir) if shim_dir is not None else "",
+        os.environ.get("LAGK_REAL_RG_PATH", ""),
+        os.environ.get("PATH", ""),
+        str(Path.home()),
+        os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("ProgramFiles", ""),
+        os.environ.get("ProgramData", ""),
+    )
+    with _RG_DISCOVERY_LOCK:
+        cached_p = _RG_DISCOVERY_CACHE.get(cache_key)
+    if cached_p is not None:
+        try:
+            cp = Path(cached_p)
+            if cp.is_file() and not is_link_or_junction(cp) and (os.name == "nt" or os.access(cp, os.X_OK)):
+                return cached_p
+        except OSError:
+            pass
+        with _RG_DISCOVERY_LOCK:
+            _RG_DISCOVERY_CACHE.pop(cache_key, None)
+    resolved = _find_real_rg_uncached(shim_dir)
+    if resolved is not None:
+        with _RG_DISCOVERY_LOCK:
+            if len(_RG_DISCOVERY_CACHE) >= 32:
+                _RG_DISCOVERY_CACHE.clear()
+            _RG_DISCOVERY_CACHE[cache_key] = resolved
+    return resolved
+
+
+def _find_real_rg_uncached(shim_dir: Path | None = None) -> str | None:
     names = ("rg.exe", "rg") if os.name == "nt" else ("rg",)
     exclude_dirs: tuple[Path, ...] = ()
     shim_files: list[Path] = []
@@ -1028,18 +1105,6 @@ def find_real_rg(shim_dir: Path | None = None) -> str | None:
     if found_in_path:
         return found_in_path
 
-    for fallback in (
-        Path.home() / ".local" / "bin" / ("rg.exe" if os.name == "nt" else "rg"),
-        Path("/opt/homebrew/bin/rg"),
-        Path("/usr/local/bin/rg"),
-        Path("/usr/bin/rg"),
-    ):
-        try:
-            if fallback.is_file() and not _is_shim(fallback):
-                return str(fallback.resolve())
-        except OSError:
-            continue
-
     cleaned_dirs: list[str] = []
     for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
         entry = _clean_path_entry(raw_entry)
@@ -1055,8 +1120,25 @@ def find_real_rg(shim_dir: Path | None = None) -> str | None:
         which_rg = shutil.which("rg", path=os.pathsep.join(cleaned_dirs))
         if which_rg:
             wp = Path(which_rg)
-            if wp.is_file() and not _is_shim(wp):
-                return str(wp.resolve())
+            try:
+                if wp.is_file() and not _is_shim(wp):
+                    return str(wp.resolve())
+            except OSError:
+                pass
+
+    for fallback in _iter_common_rg_fallbacks():
+        try:
+            if is_link_or_junction(fallback):
+                continue
+            if not fallback.is_file():
+                continue
+            if os.name != "nt" and not os.access(fallback, os.X_OK):
+                continue
+            if _is_shim(fallback):
+                continue
+            return str(fallback.resolve())
+        except OSError:
+            continue
     return None
 
 

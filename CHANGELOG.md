@@ -12,6 +12,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Zero-Trust Mesh Security & Anti-Oracle ACL (`gateway/mesh_security.py`, `gateway/node_registry.py`)**: Pure-stdlib RFC 5869 HKDF-SHA256 directional subkeys (`k_node_to_hub` / `k_hub_to_node`), HMAC-SHA256 request signing (`±30s` + Nonce cache), zero-token Challenge-Response `/internal/node/ping`, strict literal-IP SSRF guard (`GEMBRIDGE_TRUSTED_MESH_CIDRS`), fail-closed `AuthPrincipal` (default `["local"]`), `visibility=global` write gate, and `n:<node_id>:<local_id>` Hub-boundary handle wrapping.
   - **CLI & `/ui` Controls (`gateway/cli.py`, `/ui` Nodes tab)**: Added `gembridge node {pair, join, up, list, revoke, probe}`, Hub `/ui` Nodes & Grant ACL matrix, and Edge loopback `/ui` Remote Kill Switch.
 
+## [0.9.6] - 2026-12-10
+
+### Added
+- **Optional `[office]` pack (`office_read` / `office_write`) ([#2](https://github.com/mingzi206-gh/GemBridge/issues/2), [#6](https://github.com/mingzi206-gh/GemBridge/pull/6), [#9](https://github.com/mingzi206-gh/GemBridge/pull/9))**: Opt-in `pip install "gembridge[office]"` support for `.xlsx`, `.docx`, and `.pdf` (read-only) while keeping core dependencies strictly `starlette` + `uvicorn`.
+  - Deep OOXML/Excel hardening: zip-bomb streaming caps (`2 MiB` meta-XML cap), `[Content_Types].xml` & `.rels` DOM inspection (preserving benign `http://`/`https://`/`mailto:` hyperlinks while blocking external templates/macros/char-ref bypasses/duplicate-attribute shadowing/internal `externallink`/`macrosheet`/`attachedtemplate`), `vbaData.xml` & `externallinks/` blocking, strengthened Excel formula/DDE guard (control chars, BOM/NBSP/NFKC fullwidth), sparse `XFD` bounded `ws.iter_rows`, per-cell `char_limit` truncation, cumulative `append_table` (`<=10,000` cells) and `append_rows` empty-row/max-row/sheet-title bounds, `os.fchmod` atomic permission preservation, and `desktop_bridge` blocking of macro/DDE extensions (`.xlsm`, `.docm`, `.pptm`, `.xlam`, `.xlsb`, `.xltm`, `.dotm`, `.iqy`, `.slk`).
+- **Optional structured blocker inbox / verification gate on `collab_board` ([#4](https://github.com/mingzi206-gh/GemBridge/issues/4), [#5](https://github.com/mingzi206-gh/GemBridge/pull/5))**: Additive `blocked` post kind with strictly validated optional `structured` objects (`require_structured=true` per-post opt-in, NUL rejection & CRLF normalization), `collab_board(action="blockers")` / `GET /v1/collab/posts?blockers_only=1` oldest-first inbox excluding resolved threads by default (`include_resolved=1` override), exposed in `readonly` profile schema.
+- **Optional `shell_exec` compact output, guarded `TASK_GATEWAY_EXTRA_PATH`, and tunable read/output limits ([#10](https://github.com/mingzi206-gh/GemBridge/issues/10))**:
+  - `shell_exec(compact=True, max_compact_chars=...)` reuses GemBridge's built-in compactor strictly *after* `ctx.redact()` (lossless by default; `files_read`/`files_read_batch`/`files_patch` stay strictly lossless).
+  - Local-only, append-only `TASK_GATEWAY_EXTRA_PATH` (strictly after `ctx.bin_dir` and OS system `PATH`, live re-validated against workspace/`@mount`/home/temp/world-writable dirs, capped at 16 entries) for `shell_exec` and `job_submit(tool="shell")`.
+  - Local `gateway.env` tuning via `TASK_GATEWAY_MAX_READ_LINES` (`100..2000`, batch scaling `<=4000`) and `TASK_GATEWAY_MAX_OUTPUT_CHARS` (`4000..80000`), reflected dynamically in `/v1/spec` and MCP `tools/list`.
+
+### Performance & Reliability
+- **Cached `tools/list`, lifespan Hub prewarm, `rg` fallback/early-cap, SQLite WAL retries & O(1) log tailing ([#11](https://github.com/mingzi206-gh/GemBridge/pull/11))**:
+  - Pure O(1) `_get_mcp_capability_state` + generation-keyed `tools/list` cache (returning defensive copies while keeping `initialize` `handoff_beacon` always fresh), lifespan-only tracked/cancellable Hub prewarm with per-server cooldown, and `15s` non-streaming `job_status` `wait_sec` clamp.
+  - Trusted non-wildcard `rg` fallback discovery (rejecting symlinks/junctions + checking POSIX `X_OK`), per-search path cache + early-cap break preserving fail-closed sensitive filtering, bounded SQLite WAL lock retries with explicit rollback, Windows lock-safe log rollover with 30s `PermissionError` cooldown (`TASK_GATEWAY_LOG_MAX_MB`), and O(1) reverse-chunk UTF-8 audit log tailing.
+- **MCP Streamable HTTP (`2025-11-25`) hardening ([#7](https://github.com/mingzi206-gh/GemBridge/issues/7), [#8](https://github.com/mingzi206-gh/GemBridge/pull/8))**: Per-session/global SSE stream caps with clean 429 eviction, anti-oracle unauthenticated `DELETE /mcp` handling (`<60s` uptime safe), and authenticated session teardown.
+
 ## [0.9.5] - 2026-12-09
 
 ### Added
@@ -191,7 +208,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial public release of `local-agent-gateway-kit`: loopback Starlette/Uvicorn REST task gateway (`/v1/*`, `/jobs`), `session_sync.py` SQLite WAL handoff (`ACTIVE_SESSIONS.md`), `wt.py` worktree manager, `init.py` setup script, Windows/Linux CI, SVG architecture diagram, and English/Chinese READMEs.
 
-[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.5...HEAD
+[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.6...HEAD
+[0.9.6]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.2...v0.9.3

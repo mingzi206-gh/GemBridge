@@ -590,7 +590,7 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
 
     # Verify post-grace replay rejection directly on an isolated temp OAuthStore
     with tempfile.TemporaryDirectory(prefix="lagk_oauth_grace_") as gtd:
-        gstore = mcp_server.OAuthStore(Path(gtd) / "oauth.db", api_token, refresh_grace_sec=0.12)
+        gstore = mcp_server.OAuthStore(Path(gtd) / "oauth.db", api_token, refresh_grace_sec=0.6)
         gcli = gstore.register_client("GraceUnit", [cb_uri])
         gv = secrets.token_urlsafe(36)
         gc = base64.urlsafe_b64encode(hashlib.sha256(gv.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
@@ -599,7 +599,7 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
         assert gt1 is not None
         gt2 = gstore.refresh(refresh_token=gt1["refresh_token"], client_id=gcli["client_id"])
         gt2_grace = gstore.refresh(refresh_token=gt1["refresh_token"], client_id=gcli["client_id"])
-        time.sleep(0.18)
+        time.sleep(0.75)
         gt2_after = gstore.refresh(refresh_token=gt1["refresh_token"], client_id=gcli["client_id"])
         if not gt2 or not gt2_grace or gt2_grace["access_token"] != gt2["access_token"] or gt2_after is not None:
             return False, f"post_grace_unit failed gt2={bool(gt2)} grace={bool(gt2_grace)} after={gt2_after}"

@@ -378,10 +378,10 @@ class TestOfficeOptionalSupport(unittest.TestCase):
                         zf.writestr(f"e/{i}.txt", "x")
                 (ws / "many_entries.xlsx").write_bytes(many_buf.getvalue())
 
-                # Streamed decompression ratio zip bomb (> 100 MiB uncompressed from ~105 KiB deflate)
+                # Streamed decompression ratio zip bomb (> 32 MiB uncompressed from ~35 KiB deflate)
                 bomb_buf = io.BytesIO()
                 with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    zf.writestr("xl/sharedStrings.xml", b"0" * (101 * 1024 * 1024))
+                    zf.writestr("xl/sharedStrings.xml", b"0" * (33 * 1024 * 1024))
                 self.assertLess(len(bomb_buf.getvalue()), 512 * 1024)
                 (ws / "deflate_bomb.xlsx").write_bytes(bomb_buf.getvalue())
 
@@ -877,6 +877,14 @@ class TestOfficeOptionalSupport(unittest.TestCase):
                 b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/&#10;x" TargetMode="External"/></Relationships>',
             ),
             (
+                "javascript_hyperlink",
+                b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="javascript:alert(1)" TargetMode="External"/></Relationships>',
+            ),
+            (
+                "wrong_root_tag",
+                b'<NotRelationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/></NotRelationships>',
+            ),
+            (
                 "charref_obfuscated_external",
                 b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="https://evil.example/t.dotm" TargetMode="&#69;xternal"/></Relationships>',
             ),
@@ -975,6 +983,363 @@ class TestOfficeOptionalSupport(unittest.TestCase):
             self.assertEqual(res["total_pages"], 0)
             self.assertNotIn(secret_tok, res["path"])
             self.assertIn("[REDACTED]", res["path"])
+
+    def test_security_and_codesimple_round2_regressions(self) -> None:
+        def _zip_bytes(entries: dict[str, bytes]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for name, data in entries.items():
+                    zf.writestr(name, data)
+            return buf.getvalue()
+
+        # 1. Spoofed file_size=1 streamed zip-bomb (header lies, streamed decompressor catches 3 MiB > 2 MiB)
+        bomb_raw = _zip_bytes({"xl/sharedStrings.xml": b"0" * (3 * 1024 * 1024)})
+        orig_infolist = zipfile.ZipFile.infolist
+        orig_open = zipfile.ZipFile.open
+
+        def _spoofed_infolist(zf_self: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+            infos = orig_infolist(zf_self)
+            for info in infos:
+                info.file_size = 1
+            return infos
+
+        def _real_open(zf_self: zipfile.ZipFile, name: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            if isinstance(name, zipfile.ZipInfo):
+                name.file_size = 3 * 1024 * 1024
+            return orig_open(zf_self, name, mode, *args, **kwargs)
+
+        with (
+            mock.patch.object(zipfile.ZipFile, "infolist", _spoofed_infolist),
+            mock.patch.object(zipfile.ZipFile, "open", _real_open),
+        ):
+            with self.assertRaises(office_ops.OfficePayloadTooLargeError) as ctx_bomb:
+                office_ops._validate_magic_and_archive(bomb_raw, ".xlsx", max_uncompressed_bytes=2 * 1024 * 1024)
+            self.assertIn("decompressed stream", str(ctx_bomb.exception))
+
+        # 2. XML character-reference bypass in .rels & active paths / content types
+        encoded_ext_rels = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" '
+            b'Target="https://evil.example/t.dotm" TargetMode="&#x45;xternal"/>'
+            b"</Relationships>"
+        )
+        with self.assertRaises(office_ops.OfficeValidationError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"word/_rels/settings.xml.rels": encoded_ext_rels}), ".docx")
+
+        bad_ct = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            b'<Override PartName="/xl/custom.bin" ContentType="application/vnd.ms-excel.vbaData+xml"/>'
+            b"</Types>"
+        )
+        with self.assertRaises(office_ops.OfficeValidationError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"[Content_Types].xml": bad_ct}), ".xlsx")
+
+        for active_path in ("xl/externalLinks/externalLink1.xml", "xl/vbaData.xml"):
+            with self.subTest(active_path=active_path):
+                with self.assertRaises(office_ops.OfficeValidationError):
+                    office_ops._validate_magic_and_archive(_zip_bytes({active_path: b"<x/>"}), ".xlsx")
+
+        # Internal .rels with blocked active/external Type, empty .rels, oversized meta-XML, and compat alias
+        self.assertEqual(
+            office_ops.MAX_OFFICE_ZIP_UNCOMPRESSED_BYTES,
+            office_ops.MAX_OFFICE_ZIP_READ_UNCOMPRESSED_BYTES,
+        )
+        for bad_internal_type in ("externalLink", "macrosheet", "attachedTemplate"):
+            with self.subTest(internal_rel_type=bad_internal_type):
+                internal_rels = (
+                    b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    + f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{bad_internal_type}" Target="target.xml"/>'.encode()
+                    + b"</Relationships>"
+                )
+                with self.assertRaises(office_ops.OfficeValidationError):
+                    office_ops._validate_magic_and_archive(_zip_bytes({"xl/_rels/workbook.xml.rels": internal_rels}), ".xlsx")
+        with self.assertRaises(office_ops.OfficeValidationError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"word/_rels/document.xml.rels": b""}), ".docx")
+        # XML namespace-attribute shadowing in .rels must be rejected
+        shadowed_rels = (
+            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships" xmlns:x="urn:x">'
+            b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" '
+            b'x:Type="safe" Target="https://evil.example/t.dotm" TargetMode="External" x:TargetMode="Internal"/>'
+            b"</Relationships>"
+        )
+        with self.assertRaises(office_ops.OfficeValidationError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"word/_rels/settings.xml.rels": shadowed_rels}), ".docx")
+        with self.assertRaises(office_ops.OfficeValidationError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"[Content_Types].xml": b"<WrongRoot/>"}), ".xlsx")
+        huge_rels = (
+            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + (b" " * (office_ops._OOXML_META_XML_MAX_BYTES + 1024))
+            + b"</Relationships>"
+        )
+        with self.assertRaises(office_ops.OfficePayloadTooLargeError):
+            office_ops._validate_magic_and_archive(_zip_bytes({"word/_rels/document.xml.rels": huge_rels}), ".docx")
+
+        # 3. Formula/DDE prefix hardening (leading space, newline, BOM, NBSP, fullwidth)
+        for bad_formula in (" =1+1", "\n=CMD|' /C calc'!A0", "\ufeff=1+1", "\u00a0+1", "\uff1d1+1", "\x00safe"):
+            with self.subTest(bad_formula=bad_formula):
+                with self.assertRaises(office_ops.OfficeValidationError):
+                    office_ops._validate_write_scalar(bad_formula)
+        self.assertEqual(office_ops._validate_write_scalar(-42), -42)
+        self.assertEqual(office_ops._validate_write_scalar(-3.14), -3.14)
+
+        # 4. Excel read truncation + XFD sparse read + write sheet/empty-row bounds
+        if office_ops.has_openpyxl():
+            # Sheet name validation (>31 chars & formula prefix)
+            with self.assertRaises(office_ops.OfficeValidationError):
+                office_ops._apply_xlsx_edits(
+                    None,
+                    {"sheet": "S" * 32, "cells": {"A1": "x"}},
+                    create_if_missing=True,
+                    redact_fn=lambda s: s,
+                )
+            with self.assertRaises(office_ops.OfficeValidationError):
+                office_ops._apply_xlsx_edits(
+                    None,
+                    {"sheet": "=BadSheet", "cells": {"A1": "x"}},
+                    create_if_missing=True,
+                    redact_fn=lambda s: s,
+                )
+            # Empty-row append_rows cannot bypass _EXCEL_MAX_CELLS_UPDATED
+            with self.assertRaises(office_ops.OfficePayloadTooLargeError):
+                office_ops._apply_xlsx_edits(
+                    None,
+                    {"append_rows": [[] for _ in range(50_001)]},
+                    create_if_missing=True,
+                    redact_fn=lambda s: s,
+                )
+            # append_rows exceeding Excel's 1,048,576 max row limit is rejected
+            max_row_xlsx, _ = office_ops._apply_xlsx_edits(
+                None,
+                {"cells": {"A1048576": "tail"}},
+                create_if_missing=True,
+                redact_fn=lambda s: s,
+            )
+            with self.assertRaises(office_ops.OfficeValidationError):
+                office_ops._apply_xlsx_edits(
+                    max_row_xlsx,
+                    {"append_rows": [["overflow"]]},
+                    create_if_missing=False,
+                    redact_fn=lambda s: s,
+                )
+
+            # Truncation bug fix: ["X"*500] + [12345]*20 with char_limit=500 must truncate
+            xlsx_trunc, _ = office_ops._apply_xlsx_edits(
+                None,
+                {"values": [["X" * 500] + [12345] * 20]},
+                create_if_missing=True,
+                redact_fn=lambda s: s,
+            )
+            read_trunc = office_ops._read_xlsx_bytes(
+                xlsx_trunc, "trunc.xlsx", {}, redact_fn=lambda s: s, char_limit=500
+            )
+            self.assertTrue(read_trunc["truncated"])
+            self.assertEqual(len(read_trunc["rows"]), 1)
+            self.assertLess(len(read_trunc["rows"][0]), 21)
+
+            # Sparse XFD column DoS bound
+            xlsx_sparse, _ = office_ops._apply_xlsx_edits(
+                None,
+                {"cells": {"A1": "near", "XFD1": "far"}},
+                create_if_missing=True,
+                redact_fn=lambda s: s,
+            )
+            read_sparse = office_ops._read_xlsx_bytes(
+                xlsx_sparse, "sparse.xlsx", {"max_cols": 5, "max_rows": 5}, redact_fn=lambda s: s, char_limit=4000
+            )
+            self.assertTrue(read_sparse["truncated"])
+            self.assertEqual(len(read_sparse["rows"][0]), 5)
+            self.assertEqual(read_sparse["rows"][0][0], "near")
+
+            # Small 2x2 sheet default read must NOT falsely set truncated=True or pad to max_cols
+            xlsx_small, _ = office_ops._apply_xlsx_edits(
+                None,
+                {"values": [["a", "b"], ["c", "d"]]},
+                create_if_missing=True,
+                redact_fn=lambda s: s,
+            )
+            read_small = office_ops._read_xlsx_bytes(
+                xlsx_small, "small.xlsx", {}, redact_fn=lambda s: s, char_limit=4000
+            )
+            self.assertFalse(read_small["truncated"])
+            self.assertEqual(read_small["rows"], [["a", "b"], ["c", "d"]])
+
+        # 5. Cumulative docx append_table cap across multiple ops (> 10,000 total cells)
+        if office_ops.has_docx():
+            half_tbl = [["a"] * 100 for _ in range(60)]  # 6,000 cells each
+            with self.assertRaises(office_ops.OfficePayloadTooLargeError):
+                office_ops._apply_docx_edits(
+                    None,
+                    {
+                        "operations": [
+                            {"action": "append_table", "rows": half_tbl},
+                            {"action": "append_table", "rows": half_tbl},
+                        ]
+                    },
+                    create_if_missing=True,
+                )
+
+        # 6. PDF start_page > total_pages redacts rel_path
+        if office_ops.has_pypdf():
+            import pypdf
+
+            one_page_pdf = io.BytesIO()
+            w = pypdf.PdfWriter()
+            w.add_blank_page(width=200, height=200)
+            w.write(one_page_pdf)
+            secret_tok = "sk-" + "proj-" + "9876543210abcdefghijklmnop"
+            with self.assertRaises(office_ops.OfficeValidationError) as ctx_err:
+                office_ops._read_pdf_bytes(
+                    one_page_pdf.getvalue(),
+                    f"dir/{secret_tok}.pdf",
+                    {"start_page": 5},
+                    redact_fn=lambda s: s.replace(secret_tok, "[REDACTED]"),
+                    char_limit=4000,
+                )
+            self.assertNotIn(secret_tok, str(ctx_err.exception))
+            self.assertIn("[REDACTED]", str(ctx_err.exception))
+
+    def test_06_office_read_benign_hyperlinks_and_audit_redaction(self) -> None:
+        """Verify end-to-end office_read accepts benign https/mailto hyperlinks and redacts audit/activity paths."""
+
+        def _inject_benign_hyperlink_rels(ooxml_bytes: bytes, rels_member: str) -> bytes:
+            hyperlinks_xml = (
+                b'<Relationship Id="rIdLinkHttps" '
+                b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+                b'Target="https://example.com/docs?ref=1" TargetMode="External"/>'
+                b'<Relationship Id="rIdLinkMailto" '
+                b'Type="http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink" '
+                b'Target="mailto:team@example.com?subject=Hello" TargetMode="External"/>'
+            )
+            out_buf = io.BytesIO()
+            replaced = False
+            with zipfile.ZipFile(io.BytesIO(ooxml_bytes), "r") as zin, zipfile.ZipFile(
+                out_buf, "w", compression=zipfile.ZIP_DEFLATED
+            ) as zout:
+                for info in zin.infolist():
+                    data = zin.read(info.filename)
+                    if info.filename.replace("\\", "/").lstrip("/").lower() == rels_member.lower():
+                        close_tag = b"</Relationships>"
+                        idx = data.rfind(close_tag)
+                        self.assertGreater(idx, 0)
+                        data = data[:idx] + hyperlinks_xml + data[idx:]
+                        replaced = True
+                    zout.writestr(info, data)
+                if not replaced:
+                    zout.writestr(
+                        rels_member,
+                        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                        + hyperlinks_xml
+                        + b"</Relationships>",
+                    )
+            return out_buf.getvalue()
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(prefix="lagk_off_lnk_aud_") as td:
+                root = Path(td)
+                ws = root / "ws"
+                tok = "tok_" + secrets.token_hex(24)
+                sec_tok = "sk-" + "proj-" + "auditread0123456789abcdef"
+                rel_secret_xlsx = f"reports/{sec_tok}.xlsx"
+                app = _make_app(root / "home", ws, tok, port=18946)
+                auth = {"Authorization": f"Bearer {tok}"}
+
+                async with _asgi_lifespan(app):
+                    # 1. Benign https:// and mailto: hyperlinks must succeed end-to-end through /v1/office/read
+                    if office_ops.has_docx():
+                        raw_docx, _ = office_ops._apply_docx_edits(
+                            None, {"paragraphs": ["Doc with benign links"]}, create_if_missing=True
+                        )
+                        linked_docx = _inject_benign_hyperlink_rels(raw_docx, "word/_rels/document.xml.rels")
+                        (ws / "linked.docx").write_bytes(linked_docx)
+                        st_dr, _, dr = await _asgi_json(
+                            app, "POST", "/v1/office/read", {"path": "linked.docx"}, headers=auth, port=18946
+                        )
+                        self.assertEqual(st_dr, 200, dr)
+                        self.assertTrue(dr["ok"])
+                        self.assertEqual([p["text"] for p in dr["paragraphs"]], ["Doc with benign links"])
+
+                    if office_ops.has_openpyxl():
+                        raw_xlsx, _ = office_ops._apply_xlsx_edits(
+                            None,
+                            {"values": [["Site", "Contact"], ["Docs", "Team"]]},
+                            create_if_missing=True,
+                            redact_fn=lambda s: s,
+                        )
+                        linked_xlsx = _inject_benign_hyperlink_rels(raw_xlsx, "xl/worksheets/_rels/sheet1.xml.rels")
+                        (ws / "linked.xlsx").write_bytes(linked_xlsx)
+                        st_xr, _, xr = await _asgi_json(
+                            app, "POST", "/v1/office/read", {"path": "linked.xlsx"}, headers=auth, port=18946
+                        )
+                        self.assertEqual(st_xr, 200, xr)
+                        self.assertTrue(xr["ok"])
+                        self.assertEqual(xr["rows"], [["Site", "Contact"], ["Docs", "Team"]])
+
+                    # 2. handle_office_read (and handle_office_write) audit/activity path redaction
+                    if office_ops.has_openpyxl():
+                        st_w, _, w_res = await _asgi_json(
+                            app,
+                            "POST",
+                            "/v1/office/write",
+                            {"path": rel_secret_xlsx, "create_if_missing": True, "cells": {"A1": "ok"}},
+                            headers=auth,
+                            port=18946,
+                        )
+                        self.assertEqual(st_w, 200, w_res)
+                        self.assertNotIn(sec_tok, json.dumps(w_res))
+                        st_r, _, r_res = await _asgi_json(
+                            app, "POST", "/v1/office/read", {"path": rel_secret_xlsx}, headers=auth, port=18946
+                        )
+                        self.assertEqual(st_r, 200, r_res)
+                        self.assertNotIn(sec_tok, json.dumps(r_res))
+                    else:
+                        fake_doc = {
+                            "ok": True,
+                            "format": "xlsx",
+                            "path": "reports/[REDACTED].xlsx",
+                            "bytes": 64,
+                            "rows": [["ok"]],
+                            "row_count": 1,
+                            "truncated": False,
+                        }
+                        with (
+                            mock.patch.object(office_ops, "_has_module", return_value=True),
+                            mock.patch.object(office_ops, "read_office_document", return_value=fake_doc),
+                        ):
+                            st_r, _, r_res = await _asgi_json(
+                                app, "POST", "/v1/office/read", {"path": rel_secret_xlsx}, headers=auth, port=18946
+                            )
+                            self.assertEqual(st_r, 200, r_res)
+
+                    for h in app.state.ctx.audit_logger.handlers:
+                        h.flush()
+                    audit_text = app.state.ctx.audit_log.read_text(encoding="utf-8")
+                    self.assertNotIn(sec_tok, audit_text)
+                    events = [json.loads(ln) for ln in audit_text.splitlines() if ln.strip()]
+                    read_events = [
+                        ev for ev in events if ev.get("path") == "/v1/office/read" and ev.get("status") == 200
+                    ]
+                    self.assertTrue(read_events, f"Expected /v1/office/read 200 audit event in {events}")
+                    self.assertTrue(
+                        any("[REDACTED" in str(ev.get("detail", {}).get("path", "")) for ev in read_events),
+                        f"Expected redacted path in /v1/office/read audit event: {read_events}",
+                    )
+                    if office_ops.has_openpyxl():
+                        write_events = [
+                            ev for ev in events if ev.get("path") == "/v1/office/write" and ev.get("status") == 200
+                        ]
+                        self.assertTrue(write_events, f"Expected /v1/office/write 200 audit event in {events}")
+                        self.assertTrue(
+                            any("[REDACTED" in str(ev.get("detail", {}).get("path", "")) for ev in write_events),
+                            f"Expected redacted path in /v1/office/write audit event: {write_events}",
+                        )
+                        activity_rows = app.state.ctx.collab.get_recent_activity(limit=20)
+                        self.assertTrue(activity_rows)
+                        self.assertNotIn(sec_tok, json.dumps(activity_rows))
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

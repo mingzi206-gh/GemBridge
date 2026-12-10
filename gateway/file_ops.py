@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+from collections.abc import Sequence
 import csv
 import fnmatch
 import functools
@@ -105,8 +106,11 @@ def _resolve_and_format_rg_path(
     raw_p: str,
     base_root: Path,
     root_prefix: str,
+    path_cache: dict[str, str | None] | None = None,
 ) -> str | None:
     """Validate an rg-emitted path against base_root + sensitive rules and format with @mount prefix."""
+    if path_cache is not None and raw_p in path_cache:
+        return path_cache[raw_p]
     try:
         p = Path(raw_p)
         if not p.is_absolute():
@@ -115,10 +119,14 @@ def _resolve_and_format_rg_path(
         rel = res.relative_to(base_root)
         rel_posix = rel.as_posix() if str(rel) != "." else ""
         if not rel_posix or _is_sensitive_path(ctx, res, rel_posix, base_root=base_root):
-            return None
-        return f"{root_prefix}/{rel_posix}" if root_prefix else rel_posix
+            ans = None
+        else:
+            ans = f"{root_prefix}/{rel_posix}" if root_prefix else rel_posix
     except (ValueError, OSError):
-        return None
+        ans = None
+    if path_cache is not None:
+        path_cache[raw_p] = ans
+    return ans
 
 
 def _normalize_rg_output_line(
@@ -129,17 +137,18 @@ def _normalize_rg_output_line(
     *,
     output_mode: str = "content",
     context_lines: int = 0,
+    path_cache: dict[str, str | None] | None = None,
 ) -> str | None:
     """Validate and normalize one rg output line consistently with Python fallback (@mount/rel:...)."""
     if output_mode == "files_with_matches":
-        disp = _resolve_and_format_rg_path(ctx, line.strip(), base_root, root_prefix)
+        disp = _resolve_and_format_rg_path(ctx, line.strip(), base_root, root_prefix, path_cache)
         return ctx.redact(disp) if disp else None
 
     if output_mode == "count":
         m = re.match(r"^(.+):(\d+)$", line)
         if not m:
             return None
-        disp = _resolve_and_format_rg_path(ctx, m.group(1), base_root, root_prefix)
+        disp = _resolve_and_format_rg_path(ctx, m.group(1), base_root, root_prefix, path_cache)
         return f"{ctx.redact(disp)}:{m.group(2)}" if disp else None
 
     if line == "--":
@@ -147,7 +156,7 @@ def _normalize_rg_output_line(
 
     m = re.match(r"^([A-Za-z]:[^:\r\n]+|[^:\r\n]+):(\d+):(.*)$", line)
     if m:
-        disp = _resolve_and_format_rg_path(ctx, m.group(1), base_root, root_prefix)
+        disp = _resolve_and_format_rg_path(ctx, m.group(1), base_root, root_prefix, path_cache)
         if not disp:
             return None
         return f"{disp}:{m.group(2)}:{ctx.redact(m.group(3))}"
@@ -158,7 +167,7 @@ def _normalize_rg_output_line(
             cand_p = line[: cm.start()]
             if not cand_p:
                 continue
-            disp = _resolve_and_format_rg_path(ctx, cand_p, base_root, root_prefix)
+            disp = _resolve_and_format_rg_path(ctx, cand_p, base_root, root_prefix, path_cache)
             if disp:
                 cand_full = Path(cand_p) if Path(cand_p).is_absolute() else (base_root / cand_p)
                 if cand_full.is_file():
@@ -166,7 +175,7 @@ def _normalize_rg_output_line(
         # Fallback if file vanished mid-scan
         cm_first = re.match(r"^(.+?)-(\d+)-(.*)$", line)
         if cm_first:
-            disp = _resolve_and_format_rg_path(ctx, cm_first.group(1), base_root, root_prefix)
+            disp = _resolve_and_format_rg_path(ctx, cm_first.group(1), base_root, root_prefix, path_cache)
             if disp:
                 return f"{disp}-{cm_first.group(2)}-{ctx.redact(cm_first.group(3))}"
     return None
@@ -475,9 +484,11 @@ async def _execute_single_search(
             if rg_rc == 2:
                 err_msg = ctx.redact(_decode_bytes(err_b).strip())[:300]
                 raise ValueError(f"Invalid regex or ripgrep error: {err_msg or 'exit code 2'}")
-            raw_lines = [ln for ln in _decode_bytes(out_b).splitlines() if ln.strip()]
             allowed_lines: list[str] = []
-            for ln in raw_lines:
+            rg_path_cache: dict[str, str | None] = {}
+            for ln in _decode_bytes(out_b).splitlines():
+                if not ln.strip():
+                    continue
                 norm = _normalize_rg_output_line(
                     ctx,
                     ln,
@@ -485,9 +496,12 @@ async def _execute_single_search(
                     root_prefix,
                     output_mode=mode,
                     context_lines=ctx_n,
+                    path_cache=rg_path_cache,
                 )
                 if norm is not None:
                     allowed_lines.append(norm)
+                    if mode != "count" and len(allowed_lines) > cap:
+                        break
             truncated = len(allowed_lines) > cap
             filtered = allowed_lines[:cap]
             engine = "rg"
@@ -885,7 +899,7 @@ def _checkpoint_path_validator(ctx: GatewayContext, target: Path) -> bool:
         return False
 
 
-def _safe_create_checkpoint(ctx: GatewayContext, action: str, targets: list[tuple[Path, str]]) -> str | None:
+def _safe_create_checkpoint(ctx: GatewayContext, action: str, targets: Sequence[tuple[Path, ...] | Path]) -> str | None:
     try:
         cp = ctx.checkpoints.create_checkpoint(
             action,
@@ -1018,14 +1032,21 @@ def _plan_single_file_patch(ctx: GatewayContext, raw_path: str, edits: Any) -> d
                 hint="Add surrounding context or pass replace_all: true.",
             )
         text = text.replace(norm_target, norm_repl) if ed.get("replace_all", False) else text.replace(norm_target, norm_repl, 1)
-        out_probe = _encode_file_preserving_meta(text, native_eol, encoding, has_bom)
-        if len(out_probe) > ctx.max_file_patch_bytes:
-            raise _PatchPlanError(
-                413,
-                f"Resulting file exceeds {ctx.max_file_patch_bytes // (1024 * 1024)} MiB limit at edit index {idx} in {rel}",
-                hint=f"Keep patched file size <= {ctx.max_file_patch_bytes // (1024 * 1024)} MiB.",
-            )
+        if len(text) * 4 > ctx.max_file_patch_bytes:
+            out_probe = _encode_file_preserving_meta(text, native_eol, encoding, has_bom)
+            if len(out_probe) > ctx.max_file_patch_bytes:
+                raise _PatchPlanError(
+                    413,
+                    f"Resulting file exceeds {ctx.max_file_patch_bytes // (1024 * 1024)} MiB limit at edit index {idx} in {rel}",
+                    hint=f"Keep patched file size <= {ctx.max_file_patch_bytes // (1024 * 1024)} MiB.",
+                )
     out_bytes = _encode_file_preserving_meta(text, native_eol, encoding, has_bom)
+    if len(out_bytes) > ctx.max_file_patch_bytes:
+        raise _PatchPlanError(
+            413,
+            f"Resulting file exceeds {ctx.max_file_patch_bytes // (1024 * 1024)} MiB limit in {rel}",
+            hint=f"Keep patched file size <= {ctx.max_file_patch_bytes // (1024 * 1024)} MiB.",
+        )
     return {
         "resolved": resolved,
         "rel": rel,
@@ -1115,7 +1136,7 @@ async def _execute_multi_file_patch(
             cp_id = _safe_create_checkpoint(
                 ctx,
                 "files_patch_multi",
-                [(p["resolved"], p["rel"]) for p in plans],
+                [(p["resolved"], p["rel"], p["orig_bytes"]) for p in plans],
             )
             commit_err = _commit_all(plans)
             post_hashes: dict[Path, str] = {}

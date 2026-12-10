@@ -27,6 +27,7 @@ from .context import (
     MAX_OUTPUT_CHARS,
     MAX_SYNC_PROC_BUF_BYTES,
     GatewayContext,
+    validate_extra_path_entries,
 )
 from .security import (
     DENIED_DIR_NAMES,
@@ -198,6 +199,28 @@ def _safe_subprocess_env(
     shim_rg = ctx.bin_dir / ("rg.exe" if os.name == "nt" else "rg")
     if shim_rg.is_file():
         env["PATH"] = f"{ctx.bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    if ctx.extra_path_dirs:
+        live_valid, _ = validate_extra_path_entries(
+            ctx.extra_path_dirs,
+            workspace_root=ws,
+            extra_mounts=ctx.runtime.get_extra_mounts(),
+            home_dir=ctx.home_dir,
+        )
+        if live_valid:
+            cur_path_raw = env.get("PATH", "")
+            parts = [p for p in cur_path_raw.split(os.pathsep) if p] if cur_path_raw else []
+            seen_norm: set[str] = set()
+            for existing in parts:
+                cleaned = existing.strip().strip('"').rstrip("\\/")
+                if cleaned:
+                    seen_norm.add(os.path.normcase(cleaned) if os.name == "nt" else cleaned)
+            for extra_dir in live_valid:
+                norm_extra = extra_dir.rstrip("\\/")
+                key = os.path.normcase(norm_extra) if os.name == "nt" else norm_extra
+                if key not in seen_norm:
+                    parts.append(extra_dir)
+                    seen_norm.add(key)
+            env["PATH"] = os.pathsep.join(parts)
     rg_cfg = ctx.home_dir / ".ripgreprc"
     if rg_cfg.is_file():
         env["RIPGREP_CONFIG_PATH"] = str(rg_cfg)

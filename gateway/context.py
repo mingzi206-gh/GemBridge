@@ -19,8 +19,11 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
+import re
 import secrets
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterator, Sequence
@@ -38,6 +41,8 @@ BIND_HOST = "127.0.0.1"
 
 MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB streaming cap
 MAX_READ_LINES = 800
+MIN_READ_LINES = 100
+MAX_READ_LINES_CEILING = 2000
 MAX_READ_FILE_BYTES = 10 * 1024 * 1024  # 10 MiB pre-check cap
 MAX_IMAGE_READ_BYTES = 4 * 1024 * 1024  # 4 MiB image vision cap
 DEFAULT_MAX_FILE_WRITE_BYTES = 2 * 1024 * 1024
@@ -45,6 +50,9 @@ MAX_FILE_PATCH_BYTES = 4 * 1024 * 1024  # 4 MiB surgical patch cap
 MAX_SESSION_FILE_BYTES = 32 * 1024  # 32 KiB cap for session_sync --file
 MAX_SHELL_COMMAND_CHARS = 8192
 MAX_OUTPUT_CHARS = 32000
+MIN_OUTPUT_CHARS = 4000
+MAX_OUTPUT_CHARS_CEILING = 80000
+MAX_EXTRA_PATH_ENTRIES = 16
 MAX_SYNC_TIMEOUT = 30
 MAX_JOB_TIMEOUT = 600
 MAX_CONCURRENT_JOBS = 3
@@ -366,6 +374,8 @@ class GatewayContext:
     allow_setup_ui: bool = False
     search_engine_pref: str = "auto"
     env_passthrough_keys: set[str] = field(default_factory=set)
+    extra_path_dirs: tuple[str, ...] = ()
+    extra_path_rejected: tuple[str, ...] = ()
 
     # Multi-device mesh security & state (Phase 1A/1B)
     nodes_db: Path | None = None
@@ -613,7 +623,66 @@ def _resolve_context_security_profile(
     return cfg.get_security_profile(env_map=env_file_map)
 
 
-def _create_isolated_loggers(log_dir: Path, audit_log: Path) -> tuple[logging.Logger, logging.Logger, tuple[str, str]]:
+DEFAULT_LOG_MAX_BYTES = 25 * 1024 * 1024
+_LOG_ROLLOVER_COOLDOWN_SEC = 30.0
+
+
+class _WindowsSafeRotatingFileHandler(RotatingFileHandler):
+    """Size-bounded RotatingFileHandler resilient against transient Windows WinError 32 file locks."""
+
+    def __init__(self, *args: Any, cooldown_sec: float = _LOG_ROLLOVER_COOLDOWN_SEC, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._rollover_cooldown_sec = max(0.0, float(cooldown_sec))
+        self._rollover_blocked_until: float = 0.0
+
+    def shouldRollover(self, record: logging.LogRecord) -> int:
+        if self._rollover_blocked_until > 0.0 and time.monotonic() < self._rollover_blocked_until:
+            return 0
+        return super().shouldRollover(record)
+
+    def doRollover(self) -> None:
+        now = time.monotonic()
+        if self._rollover_blocked_until > 0.0 and now < self._rollover_blocked_until:
+            return
+        try:
+            super().doRollover()
+            self._rollover_blocked_until = 0.0
+        except PermissionError:
+            self._rollover_blocked_until = time.monotonic() + self._rollover_cooldown_sec
+            if self.stream is None and not self.delay:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    pass
+
+
+def _resolve_log_max_bytes(
+    *,
+    env_file_map: dict[str, str] | None = None,
+    env_overrides: dict[str, str] | None = None,
+) -> int:
+    raw = ""
+    if env_overrides is not None and "TASK_GATEWAY_LOG_MAX_MB" in env_overrides:
+        raw = str(env_overrides.get("TASK_GATEWAY_LOG_MAX_MB") or "").strip()
+    elif env_file_map is not None and "TASK_GATEWAY_LOG_MAX_MB" in env_file_map:
+        raw = str(env_file_map.get("TASK_GATEWAY_LOG_MAX_MB") or "").strip()
+    else:
+        raw = os.environ.get("TASK_GATEWAY_LOG_MAX_MB", "").strip()
+    if raw:
+        try:
+            return max(5, min(100, int(raw))) * 1024 * 1024
+        except ValueError:
+            pass
+    return DEFAULT_LOG_MAX_BYTES
+
+
+def _create_isolated_loggers(
+    log_dir: Path,
+    audit_log: Path,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[logging.Logger, logging.Logger, tuple[str, str]]:
+    cap_bytes = int(max_bytes) if (max_bytes is not None and max_bytes > 0) else _resolve_log_max_bytes()
     ctx_tag = secrets.token_hex(6)
     main_name = f"task-gateway.{ctx_tag}"
     audit_name = f"task-gateway-audit.{ctx_tag}"
@@ -621,12 +690,8 @@ def _create_isolated_loggers(log_dir: Path, audit_log: Path) -> tuple[logging.Lo
     main_log = logging.getLogger(main_name)
     main_log.setLevel(logging.INFO)
     main_log.propagate = False
-    fh = RotatingFileHandler(
-        log_dir / "task_gateway.log",
-        maxBytes=5 * 1024 * 1024,
-        backupCount=3,
-        encoding="utf-8",
-        delay=True,
+    fh = _WindowsSafeRotatingFileHandler(
+        log_dir / "task_gateway.log", maxBytes=cap_bytes, backupCount=3, encoding="utf-8", delay=True,
     )
     fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
     main_log.addHandler(fh)
@@ -634,17 +699,189 @@ def _create_isolated_loggers(log_dir: Path, audit_log: Path) -> tuple[logging.Lo
     audit_log_inst = logging.getLogger(audit_name)
     audit_log_inst.setLevel(logging.INFO)
     audit_log_inst.propagate = False
-    afh = RotatingFileHandler(
-        audit_log,
-        maxBytes=5 * 1024 * 1024,
-        backupCount=3,
-        encoding="utf-8",
-        delay=True,
+    afh = _WindowsSafeRotatingFileHandler(
+        audit_log, maxBytes=cap_bytes, backupCount=3, encoding="utf-8", delay=True,
     )
     afh.setFormatter(logging.Formatter("%(message)s"))
     audit_log_inst.addHandler(afh)
 
     return main_log, audit_log_inst, (main_name, audit_name)
+
+
+_EXTRA_PATH_SPLIT_RE = re.compile(r"[/\\]+")
+
+
+def _is_world_writable_dir(path: Path) -> bool:
+    if os.name == "nt":
+        return False
+    return bool(os.stat(path).st_mode & stat.S_IWOTH)
+
+
+def _path_same_or_inside(candidate: Path, forbidden: Path) -> bool:
+    try:
+        c_norm = Path(os.path.normcase(str(candidate)))
+        f_norm = Path(os.path.normcase(str(forbidden)))
+        return c_norm.is_relative_to(f_norm)
+    except Exception:
+        return False
+
+
+def _collect_forbidden_extra_path_roots(
+    *,
+    workspace_root: Path,
+    extra_mounts: Sequence[dict[str, Any]] | Sequence[Path],
+    home_dir: Path,
+) -> list[Path]:
+    raw_roots: list[Path] = [workspace_root, home_dir]
+    for item in extra_mounts:
+        if isinstance(item, dict):
+            mp = item.get("path")
+            if mp:
+                raw_roots.append(mp if isinstance(mp, Path) else Path(str(mp)))
+        elif isinstance(item, Path):
+            raw_roots.append(item)
+    try:
+        raw_roots.append(Path(tempfile.gettempdir()))
+    except Exception:
+        pass
+    if os.name != "nt":
+        raw_roots.append(Path("/tmp"))
+        raw_roots.append(Path("/var/tmp"))
+
+    out: list[Path] = []
+    seen: set[str] = set()
+    for root in raw_roots:
+        key = os.path.normcase(str(root))
+        if key not in seen:
+            seen.add(key)
+            out.append(root)
+        try:
+            res = root.resolve(strict=False)
+            rkey = os.path.normcase(str(res))
+            if rkey not in seen:
+                seen.add(rkey)
+                out.append(res)
+        except OSError:
+            pass
+    return out
+
+
+def validate_extra_path_entries(
+    entries: Sequence[str],
+    *,
+    workspace_root: Path,
+    extra_mounts: Sequence[dict[str, Any]] | Sequence[Path],
+    home_dir: Path,
+    max_entries: int = MAX_EXTRA_PATH_ENTRIES,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """
+    Validate local-only TASK_GATEWAY_EXTRA_PATH directory entries strictly.
+
+    Rejects empty entries, control characters, relative/traversal paths, non-directories,
+    paths overlapping workspace/mounts/home/temp dirs (checking raw/expanded AND resolved targets),
+    POSIX world-writable directories, and entries beyond `max_entries`.
+    """
+    forbidden_roots = _collect_forbidden_extra_path_roots(
+        workspace_root=workspace_root,
+        extra_mounts=extra_mounts,
+        home_dir=home_dir,
+    )
+    accepted: list[str] = []
+    seen_accepted: set[str] = set()
+    rejected: list[str] = []
+
+    for raw_token in entries:
+        entry = str(raw_token).strip()
+        if not entry:
+            rejected.append("<empty>: empty entry")
+            continue
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in entry):
+            rejected.append(f"{entry!r}: control characters not allowed")
+            continue
+        if entry in (".", "./", ".\\") or ".." in _EXTRA_PATH_SPLIT_RE.split(entry):
+            rejected.append(f"{entry}: path traversal or relative dot component not allowed")
+            continue
+        if entry.startswith(("~/", "~\\")):
+            p_expanded = Path(entry).expanduser()
+        else:
+            p_expanded = Path(entry)
+            if not p_expanded.is_absolute():
+                rejected.append(f"{entry}: relative path not allowed")
+                continue
+        if not p_expanded.is_absolute() or ".." in p_expanded.parts:
+            rejected.append(f"{entry}: expanded path is not absolute")
+            continue
+        try:
+            p_resolved = p_expanded.resolve(strict=True)
+        except OSError:
+            rejected.append(f"{entry}: directory does not exist")
+            continue
+        if not p_resolved.is_dir():
+            rejected.append(f"{entry}: not a directory")
+            continue
+
+        blocked_root: Path | None = None
+        for froot in forbidden_roots:
+            if _path_same_or_inside(p_expanded, froot) or _path_same_or_inside(p_resolved, froot):
+                blocked_root = froot
+                break
+        if blocked_root is not None:
+            rejected.append(f"{entry}: overlaps forbidden directory ({blocked_root})")
+            continue
+
+        try:
+            if _is_world_writable_dir(p_resolved):
+                rejected.append(f"{entry}: world-writable directory not allowed")
+                continue
+        except OSError:
+            rejected.append(f"{entry}: failed to stat directory")
+            continue
+
+        norm_key = os.path.normcase(str(p_resolved))
+        if norm_key in seen_accepted:
+            continue
+        if len(accepted) >= max_entries:
+            rejected.append(f"{entry}: exceeds max {max_entries} extra PATH entries")
+            continue
+        seen_accepted.add(norm_key)
+        accepted.append(str(p_resolved))
+
+    return tuple(accepted), tuple(rejected)
+
+
+def validate_extra_path_raw(
+    raw: str,
+    *,
+    workspace_root: Path,
+    extra_mounts: Sequence[dict[str, Any]] | Sequence[Path],
+    home_dir: Path,
+    max_entries: int = MAX_EXTRA_PATH_ENTRIES,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split raw `os.pathsep`-delimited TASK_GATEWAY_EXTRA_PATH and validate every entry."""
+    if not raw or not raw.strip():
+        return (), ()
+    return validate_extra_path_entries(
+        raw.split(os.pathsep),
+        workspace_root=workspace_root,
+        extra_mounts=extra_mounts,
+        home_dir=home_dir,
+        max_entries=max_entries,
+    )
+
+
+def _read_local_extra_path_raw(
+    *,
+    env_file_map: dict[str, str],
+    env_overrides: dict[str, str] | None,
+) -> str:
+    """Read TASK_GATEWAY_EXTRA_PATH with strict precedence: env_overrides -> env_file_map -> os.environ."""
+    if env_overrides is not None and "TASK_GATEWAY_EXTRA_PATH" in env_overrides:
+        return str(env_overrides.get("TASK_GATEWAY_EXTRA_PATH") or "")
+    if "TASK_GATEWAY_EXTRA_PATH" in env_file_map:
+        fv = str(env_file_map.get("TASK_GATEWAY_EXTRA_PATH") or "")
+        if fv.strip():
+            return fv
+    return os.environ.get("TASK_GATEWAY_EXTRA_PATH", "")
 
 
 def init_context(
@@ -720,6 +957,19 @@ def init_context(
         1024,
         4 * 1024 * 1024,
     )
+    max_read_lines = _get_int(
+        "TASK_GATEWAY_MAX_READ_LINES",
+        MAX_READ_LINES,
+        MIN_READ_LINES,
+        MAX_READ_LINES_CEILING,
+    )
+    max_batch_read_total_lines = min(4000, max(2000, max_read_lines))
+    max_output_chars = _get_int(
+        "TASK_GATEWAY_MAX_OUTPUT_CHARS",
+        MAX_OUTPUT_CHARS,
+        MIN_OUTPUT_CHARS,
+        MAX_OUTPUT_CHARS_CEILING,
+    )
     trusted_proxy_hops = _get_int("TASK_GATEWAY_TRUSTED_PROXY_HOPS", 1, 0, 10)
     sse_max_global = _get_int(
         "TASK_GATEWAY_SSE_MAX_GLOBAL",
@@ -787,6 +1037,16 @@ def init_context(
     env_passthrough_keys = exec_policy.parse_env_passthrough_raw(
         get_setting("TASK_GATEWAY_ENV_PASSTHROUGH", "")
     )
+    raw_extra_path = _read_local_extra_path_raw(
+        env_file_map=env_file_map,
+        env_overrides=env_overrides,
+    )
+    extra_path_dirs, extra_path_rejected = validate_extra_path_raw(
+        raw_extra_path,
+        workspace_root=init_workspace,
+        extra_mounts=init_extra_mounts,
+        home_dir=resolved_home,
+    )
 
     runtime = RuntimeConfig(
         workspace_root=init_workspace,
@@ -809,7 +1069,23 @@ def init_context(
         on_update=on_runtime_update,
     )
 
-    main_log, audit_log_inst, logger_names = _create_isolated_loggers(log_dir, audit_log)
+    log_max_bytes = (
+        _get_int(
+            "TASK_GATEWAY_LOG_MAX_MB",
+            DEFAULT_LOG_MAX_BYTES // (1024 * 1024),
+            5,
+            100,
+        )
+        * 1024
+        * 1024
+    )
+    main_log, audit_log_inst, logger_names = _create_isolated_loggers(
+        log_dir,
+        audit_log,
+        max_bytes=log_max_bytes,
+    )
+    for rej in extra_path_rejected:
+        main_log.warning("TASK_GATEWAY_EXTRA_PATH rejected entry: %s", rej)
     oauth_store = mcp_server.OAuthStore(oauth_db, runtime.get_api_token())
     notify_hub = mcp_server.MCPNotificationHub(max_global=sse_max_global, max_per_session=sse_max_per_session)
 
@@ -862,7 +1138,10 @@ def init_context(
         mcp_hub=None,
         memory=None,
         collab=None,
+        max_read_lines=max_read_lines,
         max_file_write_bytes=max_file_write_bytes,
+        max_output_chars=max_output_chars,
+        max_batch_read_total_lines=max_batch_read_total_lines,
         trusted_proxy_hops=trusted_proxy_hops,
         limit_concurrency=limit_concurrency,
         protect_subdir_governance=protect_subdir_governance,
@@ -877,6 +1156,8 @@ def init_context(
         trusted_mesh_cidrs=trusted_mesh_cidrs,
         node_reconnect_grace_sec=node_reconnect_grace_sec,
         remote_mcp_hub_allowlist=remote_mcp_hub_allowlist,
+        extra_path_dirs=extra_path_dirs,
+        extra_path_rejected=extra_path_rejected,
         _logger_names=logger_names,
     )
 

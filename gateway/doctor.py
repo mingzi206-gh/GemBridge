@@ -35,7 +35,7 @@ except ImportError:
     try:
         from gateway import __version__ as _PKG_VERSION
     except ImportError:
-        _PKG_VERSION = "0.9.5"
+        _PKG_VERSION = "0.9.6"
 
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)

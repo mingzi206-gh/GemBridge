@@ -309,51 +309,60 @@ def _decode_bytes(b: bytes) -> str:
 
 def get_conn() -> sqlite3.Connection:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA busy_timeout=5000;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn = sqlite3.connect(str(DB_PATH), timeout=10.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 
 def init_db() -> sqlite3.Connection:
     conn = get_conn()
-    with conn:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS sessions (
-                session_id    TEXT PRIMARY KEY,
-                status        TEXT NOT NULL DEFAULT 'active',
-                project_dir   TEXT NOT NULL DEFAULT '',
-                branch        TEXT NOT NULL DEFAULT '',
-                worktree_path TEXT NOT NULL DEFAULT '',
-                objective     TEXT NOT NULL DEFAULT '',
-                summary       TEXT NOT NULL DEFAULT '',
-                next_step     TEXT NOT NULL DEFAULT '',
-                blockers      TEXT NOT NULL DEFAULT '',
-                findings      TEXT NOT NULL DEFAULT '',
-                last_actor    TEXT NOT NULL DEFAULT '',
-                created_at    TEXT NOT NULL,
-                updated_at    TEXT NOT NULL
-            );
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        with conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id    TEXT PRIMARY KEY,
+                    status        TEXT NOT NULL DEFAULT 'active',
+                    project_dir   TEXT NOT NULL DEFAULT '',
+                    branch        TEXT NOT NULL DEFAULT '',
+                    worktree_path TEXT NOT NULL DEFAULT '',
+                    objective     TEXT NOT NULL DEFAULT '',
+                    summary       TEXT NOT NULL DEFAULT '',
+                    next_step     TEXT NOT NULL DEFAULT '',
+                    blockers      TEXT NOT NULL DEFAULT '',
+                    findings      TEXT NOT NULL DEFAULT '',
+                    last_actor    TEXT NOT NULL DEFAULT '',
+                    created_at    TEXT NOT NULL,
+                    updated_at    TEXT NOT NULL
+                );
 
-            CREATE TABLE IF NOT EXISTS session_events (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id    TEXT NOT NULL,
-                event_type    TEXT NOT NULL,
-                actor         TEXT NOT NULL DEFAULT '',
-                payload_json  TEXT NOT NULL DEFAULT '{}',
-                created_at    TEXT NOT NULL
-            );
+                CREATE TABLE IF NOT EXISTS session_events (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id    TEXT NOT NULL,
+                    event_type    TEXT NOT NULL,
+                    actor         TEXT NOT NULL DEFAULT '',
+                    payload_json  TEXT NOT NULL DEFAULT '{}',
+                    created_at    TEXT NOT NULL
+                );
 
-            CREATE INDEX IF NOT EXISTS idx_sessions_status_updated
-                ON sessions(status, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_sessions_status_updated
+                    ON sessions(status, updated_at DESC);
 
-            CREATE INDEX IF NOT EXISTS idx_session_events_sid
-                ON session_events(session_id, id DESC);
-            """
-        )
+                CREATE INDEX IF NOT EXISTS idx_session_events_sid
+                    ON session_events(session_id, id DESC);
+                """
+            )
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 

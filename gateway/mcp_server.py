@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import copy
 import hashlib
 import inspect
 import json
@@ -82,7 +83,7 @@ SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
 log = logging.getLogger("gembridge.mcp")
-MCP_SERVER_VERSION = str(_PKG_VERSION or "0.9.5")
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.9.6")
 
 SSE_MAX_GLOBAL_STREAMS = 64
 SSE_MAX_SESSION_STREAMS = 8
@@ -90,6 +91,7 @@ SSE_PING_INTERVAL_S = 15.0
 MAX_ISSUED_SESSIONS = 1024
 UNAUTH_DELETE_RATE_WINDOW_S = 60.0
 UNAUTH_DELETE_MAX_PER_WINDOW = 30
+MAX_NON_STREAM_JOB_WAIT_SEC = 15.0
 
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SERVER_ISSUED_SESSION_ID_RE = re.compile(r"^lagk_mcp_[0-9a-f]{24,32}$")
@@ -650,13 +652,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_status",
-        "description": "Poll live streaming status and redacted stdout/stderr of an asynchronous background job. Set wait_sec (up to 25) to long-poll and wake immediately when the job finishes instead of sleeping in shell_exec; pass stdout_offset/stderr_offset for incremental delta logs or compact=true on completed test runs.",
+        "description": "Poll live streaming status and redacted stdout/stderr of an asynchronous background job. Set wait_sec (up to 25 with SSE progress, clamped to 15 on non-streaming JSON-RPC) to long-poll and wake immediately when the job finishes instead of sleeping in shell_exec; pass stdout_offset/stderr_offset for incremental delta logs or compact=true on completed test runs.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job_id": {"type": "string", "description": "Job ID returned by job_submit."},
                 "tail_chars": {"type": "integer", "minimum": 100, "maximum": 32000, "description": "Optional trailing character window for live logs."},
-                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional long-poll wait in seconds (0..25). Wakes immediately as soon as the job reaches a terminal state."},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional long-poll wait in seconds (0..25; clamped to 15 on non-streaming POST /mcp). Wakes immediately as soon as the job reaches a terminal state."},
                 "stdout_offset": {"type": "integer", "minimum": 0, "description": "Optional character offset to fetch only new stdout delta since the previous poll."},
                 "stderr_offset": {"type": "integer", "minimum": 0, "description": "Optional character offset to fetch only new stderr delta since the previous poll."},
                 "compact": {"type": "boolean", "default": False, "description": "When true on a finished job (without offsets), return a compacted high-signal summary of test/build logs."},
@@ -778,21 +780,21 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "collab_board",
-        "description": "Multi-client / multi-agent coordination board and advisory file leases: read or post handoffs/findings/questions/claims, resume a thread with recent checkpoints and pinned rules, list threads, and claim/release advisory file leases. Stay quiet during routine solo work; post a concise handoff or finding before handing off between clients/sessions or after multi-agent reviews.",
+        "description": "Multi-client / multi-agent coordination board and advisory file leases: read or post handoffs/findings/questions/claims, resume a thread with recent checkpoints and pinned rules, list threads, list the oldest-first blocker inbox, and claim/release advisory file leases. Optional structured gate: kind='blocked'/'done' posts may carry a validated 'structured' object (mandatory when require_structured=true). Stay quiet during routine solo work; post a concise handoff or finding before handing off between clients/sessions or after multi-agent reviews.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["read", "post", "resume", "threads", "claim_lease", "release_lease", "leases"],
-                    "description": "read: list board posts; post: publish update; resume: get latest handoff + directives + recent posts + leases + checkpoints + pinned rules; threads: list active threads; claim_lease/release_lease/leases: manage advisory file locks.",
+                    "enum": ["read", "post", "resume", "threads", "blockers", "claim_lease", "release_lease", "leases"],
+                    "description": "read: list board posts; post: publish update; resume: get latest handoff + directives + recent posts + leases + checkpoints + pinned rules; threads: list active threads; blockers: oldest-first inbox of unresolved kind='blocked' posts; claim_lease/release_lease/leases: manage advisory file locks.",
                 },
                 "body": {"type": "string", "description": "Message body (required for action='post')."},
                 "scope": {"type": "string", "description": "Scope filter or target ('global' or 'project:<name>')."},
                 "thread_id": {"type": "string", "description": "Thread identifier (default 'default' for post)."},
                 "kind": {
                     "type": "string",
-                    "enum": ["handoff", "finding", "question", "directive", "claim", "done"],
+                    "enum": ["handoff", "finding", "question", "directive", "claim", "done", "blocked"],
                     "description": "Post kind ('directive' is reserved for local /ui human overseer on post).",
                 },
                 "to_author": {"type": "string", "description": "Optional target peer alias (for action='post')."},
@@ -804,6 +806,12 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "worktree_path": {"type": "string", "description": "Optional worktree path metadata (for post or claim_lease)."},
                 "branch": {"type": "string", "description": "Optional git branch name (for action='post')."},
                 "ttl_hours": {"type": "number", "minimum": 1, "maximum": 720, "description": "Optional post expiry TTL in hours (for action='post')."},
+                "structured": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Optional structured gate fields (for action='post'): kind='blocked' requires blocked_by/unblocked_by/advances_while_blocked; kind='done' requires diff/tests/risks/next_step. Validated strictly when supplied.",
+                },
+                "require_structured": {"type": "boolean", "default": False, "description": "Opt-in verification gate: when true, kind='blocked'/'done' posts must include a complete 'structured' object (for action='post')."},
                 "since_seq": {"type": "integer", "minimum": 0, "description": "Return posts with seq > since_seq (for action='read')."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30, "description": "Max posts/threads to return."},
                 "paths": {
@@ -817,6 +825,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "lease_id": {"type": "string", "description": "Specific lease ID to release (for action='release_lease')."},
                 "all_mine": {"type": "boolean", "default": False, "description": "Release all active leases owned by caller (for action='release_lease')."},
                 "include_expired": {"type": "boolean", "default": False, "description": "Include recently expired leases (for action='leases')."},
+                "include_resolved": {"type": "boolean", "default": False, "description": "Include blockers superseded by a newer 'done' post in the same thread/scope (for action='blockers')."},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -839,6 +848,18 @@ MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
             "command": {"type": "string", "description": "Shell command string to execute inside cwd."},
             "cwd": {"type": "string", "default": ".", "description": "Relative working directory inside workspace."},
             "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
+            "compact": {
+                "type": "boolean",
+                "default": False,
+                "description": "When true, distill verbose stdout/stderr using the built-in post-redaction compactor (default false is lossless).",
+            },
+            "max_compact_chars": {
+                "type": "integer",
+                "minimum": 300,
+                "maximum": 16000,
+                "default": 4000,
+                "description": "Maximum character budget when compact=true.",
+            },
         },
         "required": ["command"],
         "additionalProperties": False,
@@ -1108,6 +1129,7 @@ def build_mcp_and_oauth_routes(
     allow_shell: bool = False,
     read_only: bool = False,
     get_runtime_state: Callable[[], dict[str, Any]] | None = None,
+    get_capability_state: Callable[[], dict[str, Any]] | None = None,
     mcp_hub: Any | None = None,
     shutdown_event: asyncio.Event | None = None,
     notification_hub: MCPNotificationHub | None = None,
@@ -1118,13 +1140,21 @@ def build_mcp_and_oauth_routes(
     notify_hub = notification_hub or MCPNotificationHub()
     _issued_sessions_lock = threading.Lock()
     _issued_sessions: collections.OrderedDict[str, float] = collections.OrderedDict()
+    _tools_cache_lock = threading.Lock()
+    _tools_list_cache: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+
+    def _on_hub_tools_changed() -> int:
+        with _tools_cache_lock:
+            _tools_list_cache.clear()
+        return notify_hub.notify_tools_changed()
+
     if mcp_hub is not None:
         setter = getattr(mcp_hub, "set_on_tools_changed", None)
         if callable(setter):
-            setter(notify_hub.notify_tools_changed)
+            setter(_on_hub_tools_changed)
         elif hasattr(mcp_hub, "on_tools_changed"):
             try:
-                setattr(mcp_hub, "on_tools_changed", notify_hub.notify_tools_changed)
+                setattr(mcp_hub, "on_tools_changed", _on_hub_tools_changed)
             except Exception:
                 pass
 
@@ -1330,15 +1360,7 @@ def build_mcp_and_oauth_routes(
             return await check_auth_async(request)
         return await asyncio.to_thread(check_auth, request)
 
-    def _runtime_state() -> dict[str, Any]:
-        raw: dict[str, Any] = {}
-        if get_runtime_state is not None:
-            try:
-                res = get_runtime_state()
-                if isinstance(res, dict):
-                    raw = res
-            except Exception:
-                raw = {}
+    def _normalize_state_dict(raw: dict[str, Any]) -> dict[str, Any]:
         eff_ws_raw = raw.get("workspace_root", workspace_root)
         eff_ws = eff_ws_raw if isinstance(eff_ws_raw, Path) else Path(str(eff_ws_raw))
         eff_pub = str(
@@ -1373,101 +1395,44 @@ def build_mcp_and_oauth_routes(
             "shell_dialect": raw.get("shell_dialect"),
             "desktop_clis": raw.get("desktop_clis"),
             "is_broad_workspace": bool(raw.get("is_broad_workspace", False)),
+            "max_read_lines": int(raw.get("max_read_lines") or 800),
+            "max_batch_read_total_lines": int(raw.get("max_batch_read_total_lines") or 2000),
+            "max_output_chars": int(raw.get("max_output_chars") or 32000),
         }
 
-    def _build_effective_tool_defs(
-        state: dict[str, Any],
-        *,
-        principal: mesh_security.AuthPrincipal | None = None,
+    def _runtime_state() -> dict[str, Any]:
+        raw: dict[str, Any] = {}
+        if get_runtime_state is not None:
+            try:
+                res = get_runtime_state()
+                if isinstance(res, dict):
+                    raw = res
+            except Exception:
+                raw = {}
+        return _normalize_state_dict(raw)
+
+    def _capability_state() -> dict[str, Any]:
+        if get_capability_state is None:
+            return _runtime_state()
+        raw: dict[str, Any] = {}
+        try:
+            res = get_capability_state()
+            if isinstance(res, dict):
+                raw = res
+        except Exception:
+            raw = {}
+        return _normalize_state_dict(raw)
+
+    def _hub_cache_token() -> Any:
+        if mcp_hub is None:
+            return None
+        gen_fn = getattr(mcp_hub, "get_tools_generation", None)
+        return int(gen_fn()) if callable(gen_fn) else None
+
+    def _apply_node_schema_injection(
+        defs: list[dict[str, Any]],
+        principal: mesh_security.AuthPrincipal | None,
     ) -> list[dict[str, Any]]:
-        eff_ro = bool(state["read_only"])
-        eff_shell = bool(state["allow_shell"]) and not eff_ro
-        eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
-        eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
-        eff_allowed = state.get("allowed_tools")
-
-        defs = [
-            json.loads(json.dumps(t))
-            for t in MCP_TOOL_DEFINITIONS
-            if (not eff_ro or t["name"] not in _MUTATING_MCP_TOOLS)
-            and (eff_builtin_memory or t["name"] != "memory_manage")
-        ]
-        if eff_ro:
-            ro_tools = ["git", "rg", "session_sync", "wt"]
-            for td in defs:
-                if td["name"] == "exec_tool":
-                    td["inputSchema"]["properties"]["tool"]["enum"] = ro_tools
-                    td["annotations"]["readOnlyHint"] = True
-                    td["annotations"]["destructiveHint"] = False
-                    td["annotations"]["idempotentHint"] = True
-                elif td["name"] == "local_http_check":
-                    td["inputSchema"]["properties"]["method"]["enum"] = ["GET", "HEAD"]
-                    td["annotations"]["readOnlyHint"] = True
-                    td["annotations"]["destructiveHint"] = False
-                    td["annotations"]["idempotentHint"] = True
-                elif td["name"] == "memory_manage":
-                    td["inputSchema"]["properties"]["action"]["enum"] = ["search", "get", "stats"]
-                    td["annotations"]["readOnlyHint"] = True
-                    td["annotations"]["destructiveHint"] = False
-                    td["annotations"]["idempotentHint"] = True
-                elif td["name"] == "collab_board":
-                    td["inputSchema"]["properties"]["action"]["enum"] = ["read", "resume", "threads", "leases"]
-                    td["annotations"]["readOnlyHint"] = True
-                    td["annotations"]["destructiveHint"] = False
-                    td["annotations"]["idempotentHint"] = True
-        else:
-            if eff_allowed:
-                tool_list = list(eff_allowed)
-                for td in defs:
-                    if td["name"] in ("exec_tool", "job_submit"):
-                        td["inputSchema"]["properties"]["tool"]["enum"] = list(tool_list)
-            for td in defs:
-                if td["name"] == "local_http_check":
-                    td["inputSchema"]["properties"]["method"]["enum"] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
-                    td["annotations"]["readOnlyHint"] = False
-                    td["annotations"]["destructiveHint"] = False
-                    td["annotations"]["idempotentHint"] = False
-            if eff_shell:
-                for td in defs:
-                    if td["name"] in ("exec_tool", "job_submit"):
-                        enum_list = td["inputSchema"]["properties"]["tool"]["enum"]
-                        if "shell" not in enum_list:
-                            enum_list.append("shell")
-                defs.append(json.loads(json.dumps(MCP_SHELL_TOOL_DEFINITION)))
-                defs.append(json.loads(json.dumps(MCP_PROC_TOOL_DEFINITION)))
-            if eff_desktop:
-                defs.append(json.loads(json.dumps(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION)))
-
-        if office_ops.has_office_read_support():
-            defs.append(json.loads(json.dumps(MCP_OFFICE_READ_TOOL_DEFINITION)))
-        if not eff_ro and office_ops.has_office_write_support():
-            defs.append(json.loads(json.dumps(MCP_OFFICE_WRITE_TOOL_DEFINITION)))
-
-        if mcp_hub is not None:
-            list_fn = getattr(mcp_hub, "list_exposed_tools", None)
-            if callable(list_fn):
-                try:
-                    bridged = list_fn(read_only=eff_ro)
-                    if isinstance(bridged, list):
-                        for btool in bridged:
-                            if not isinstance(btool, dict):
-                                continue
-                            if btool.get("name") == "mcp_hub_search":
-                                bcopy = json.loads(json.dumps(btool))
-                                schema = bcopy.setdefault("inputSchema", {"type": "object", "properties": {}})
-                                props = schema.setdefault("properties", {})
-                                if isinstance(props, dict) and "include_schema" not in props:
-                                    props["include_schema"] = {
-                                        "type": "boolean",
-                                        "default": False,
-                                        "description": "Set true to include full JSON inputSchema for each matched tool (default false returns compact summaries).",
-                                    }
-                                defs.append(bcopy)
-                            else:
-                                defs.append(json.loads(json.dumps(btool)))
-                except Exception:
-                    pass
-
         # Inject `node` parameter ONLY when >=1 registered remote node is visible to this principal.
         # Single-device deployments (0 remote nodes) keep 100% untouched schemas & exact tool counts.
         registered_remote = node_registry.active_remote_node_ids() if node_registry is not None else []
@@ -1516,10 +1481,159 @@ def build_mcp_and_oauth_routes(
                     }
         return defs
 
+    def _build_effective_tool_defs(
+        state: dict[str, Any],
+        *,
+        principal: mesh_security.AuthPrincipal | None = None,
+    ) -> list[dict[str, Any]]:
+        eff_ro = bool(state["read_only"])
+        eff_shell = bool(state["allow_shell"]) and not eff_ro
+        eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
+        eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
+        eff_allowed = state.get("allowed_tools")
+        eff_max_read_lines = int(state.get("max_read_lines") or 800)
+        eff_max_batch_lines = int(state.get("max_batch_read_total_lines") or 2000)
+        eff_max_output_chars = int(state.get("max_output_chars") or 32000)
+        off_r = office_ops.has_office_read_support()
+        off_w = (not eff_ro) and office_ops.has_office_write_support()
+        hub_gen = _hub_cache_token()
+        cache_key = (
+            (
+                eff_ro,
+                eff_shell,
+                eff_desktop,
+                eff_builtin_memory,
+                tuple(eff_allowed) if eff_allowed else None,
+                off_r,
+                off_w,
+                hub_gen,
+                eff_max_read_lines,
+                eff_max_batch_lines,
+                eff_max_output_chars,
+            )
+            if (mcp_hub is None or hub_gen is not None) else None
+        )
+        if cache_key is not None:
+            with _tools_cache_lock:
+                hit = _tools_list_cache.get(cache_key)
+                if hit is not None:
+                    return _apply_node_schema_injection(copy.deepcopy(hit), principal)
+
+        defs = [
+            copy.deepcopy(t)
+            for t in MCP_TOOL_DEFINITIONS
+            if (not eff_ro or t["name"] not in _MUTATING_MCP_TOOLS)
+            and (eff_builtin_memory or t["name"] != "memory_manage")
+        ]
+        if eff_ro:
+            ro_tools = ["git", "rg", "session_sync", "wt"]
+            for td in defs:
+                if td["name"] == "exec_tool":
+                    td["inputSchema"]["properties"]["tool"]["enum"] = ro_tools
+                    td["annotations"]["readOnlyHint"] = True
+                    td["annotations"]["destructiveHint"] = False
+                    td["annotations"]["idempotentHint"] = True
+                elif td["name"] == "local_http_check":
+                    td["inputSchema"]["properties"]["method"]["enum"] = ["GET", "HEAD"]
+                    td["annotations"]["readOnlyHint"] = True
+                    td["annotations"]["destructiveHint"] = False
+                    td["annotations"]["idempotentHint"] = True
+                elif td["name"] == "memory_manage":
+                    td["inputSchema"]["properties"]["action"]["enum"] = ["search", "get", "stats"]
+                    td["annotations"]["readOnlyHint"] = True
+                    td["annotations"]["destructiveHint"] = False
+                    td["annotations"]["idempotentHint"] = True
+                elif td["name"] == "collab_board":
+                    td["inputSchema"]["properties"]["action"]["enum"] = ["read", "resume", "threads", "blockers", "leases"]
+                    td["annotations"]["readOnlyHint"] = True
+                    td["annotations"]["destructiveHint"] = False
+                    td["annotations"]["idempotentHint"] = True
+        else:
+            if eff_allowed:
+                tool_list = list(eff_allowed)
+                for td in defs:
+                    if td["name"] in ("exec_tool", "job_submit"):
+                        td["inputSchema"]["properties"]["tool"]["enum"] = list(tool_list)
+            for td in defs:
+                if td["name"] == "local_http_check":
+                    td["inputSchema"]["properties"]["method"]["enum"] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+                    td["annotations"]["readOnlyHint"] = False
+                    td["annotations"]["destructiveHint"] = False
+                    td["annotations"]["idempotentHint"] = False
+            if eff_shell:
+                for td in defs:
+                    if td["name"] in ("exec_tool", "job_submit"):
+                        enum_list = td["inputSchema"]["properties"]["tool"]["enum"]
+                        if "shell" not in enum_list:
+                            enum_list.append("shell")
+                defs.append(copy.deepcopy(MCP_SHELL_TOOL_DEFINITION))
+                defs.append(copy.deepcopy(MCP_PROC_TOOL_DEFINITION))
+            if eff_desktop:
+                defs.append(copy.deepcopy(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION))
+
+        for td in defs:
+            tname = td.get("name")
+            if tname == "files_read":
+                td["description"] = (
+                    f"Read a line slice of a text file inside the workspace (up to {eff_max_read_lines} lines/call, "
+                    "with pagination cursors, optional line_numbers prefixing, and secret redaction)."
+                )
+            elif tname == "files_read_batch":
+                td["description"] = (
+                    f"Read up to 10 workspace file slices in a single MCP roundtrip (total {eff_max_batch_lines} lines budget, "
+                    "per-item error isolation, optional line_numbers, & secret redaction). Prefer this when inspecting multiple files."
+                )
+            elif tname == "job_status":
+                tail_prop = td.get("inputSchema", {}).get("properties", {}).get("tail_chars")
+                if isinstance(tail_prop, dict):
+                    tail_prop["maximum"] = eff_max_output_chars
+
+        if office_ops.has_office_read_support():
+            off_read_def = copy.deepcopy(MCP_OFFICE_READ_TOOL_DEFINITION)
+            mc_prop = off_read_def.get("inputSchema", {}).get("properties", {}).get("max_chars")
+            if isinstance(mc_prop, dict):
+                mc_prop["maximum"] = eff_max_output_chars
+                mc_prop["default"] = eff_max_output_chars
+                mc_prop["description"] = f"Maximum total extracted characters (<={eff_max_output_chars})."
+            defs.append(off_read_def)
+        if not eff_ro and office_ops.has_office_write_support():
+            defs.append(copy.deepcopy(MCP_OFFICE_WRITE_TOOL_DEFINITION))
+
+        if mcp_hub is not None:
+            list_fn = getattr(mcp_hub, "list_exposed_tools", None)
+            if callable(list_fn):
+                try:
+                    bridged = list_fn(read_only=eff_ro)
+                    if isinstance(bridged, list):
+                        for btool in bridged:
+                            if not isinstance(btool, dict):
+                                continue
+                            if btool.get("name") == "mcp_hub_search":
+                                bcopy = copy.deepcopy(btool)
+                                schema = bcopy.setdefault("inputSchema", {"type": "object", "properties": {}})
+                                props = schema.setdefault("properties", {})
+                                if isinstance(props, dict) and "include_schema" not in props:
+                                    props["include_schema"] = {
+                                        "type": "boolean",
+                                        "default": False,
+                                        "description": "Set true to include full JSON inputSchema for each matched tool (default false returns compact summaries).",
+                                    }
+                                defs.append(bcopy)
+                            else:
+                                defs.append(copy.deepcopy(btool))
+                except Exception:
+                    pass
+        if cache_key is not None:
+            with _tools_cache_lock:
+                if len(_tools_list_cache) >= 8:
+                    _tools_list_cache.clear()
+                _tools_list_cache[cache_key] = copy.deepcopy(defs)
+        return _apply_node_schema_injection(defs, principal)
+
     def _public_base_url(request: Request) -> str:
         return _resolve_public_base_url(
             request,
-            public_url=str(_runtime_state().get("public_url") or ""),
+            public_url=str(_capability_state().get("public_url") or ""),
             bind_port=bind_port,
             trusted_proxy_hops=trusted_proxy_hops,
         )
@@ -1665,7 +1779,7 @@ def build_mcp_and_oauth_routes(
         }
 
     async def _call_mcp_tool(orig_request: Request, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        state = _runtime_state()
+        state = _capability_state()
         eff_ro = bool(state["read_only"])
         eff_shell = bool(state["allow_shell"]) and not eff_ro
         eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
@@ -2099,7 +2213,16 @@ def build_mcp_and_oauth_routes(
                 if "tail_chars" in arguments:
                     qp["tail_chars"] = arguments["tail_chars"]
                 if "wait_sec" in arguments:
-                    qp["wait_sec"] = arguments["wait_sec"]
+                    raw_ws = arguments["wait_sec"]
+                    has_sse_prog = bool(getattr(getattr(orig_request, "state", None), "mcp_sse_progress", False))
+                    if not has_sse_prog and not isinstance(raw_ws, bool):
+                        try:
+                            ws_val = float(raw_ws)
+                            if ws_val == ws_val and ws_val > MAX_NON_STREAM_JOB_WAIT_SEC:
+                                raw_ws = MAX_NON_STREAM_JOB_WAIT_SEC
+                        except (TypeError, ValueError):
+                            pass
+                    qp["wait_sec"] = raw_ws
                 if "stdout_offset" in arguments:
                     qp["stdout_offset"] = arguments["stdout_offset"]
                 if "stderr_offset" in arguments:
@@ -2245,6 +2368,22 @@ def build_mcp_and_oauth_routes(
                 if arguments.get("limit") is not None:
                     qp_t["limit"] = arguments["limit"]
                 st, data = await _dispatch_internal(orig_request, "collab_posts_list", "GET", "/v1/collab/posts", query_params=qp_t)
+            elif act == "blockers":
+                if "collab_posts_list" not in handlers:
+                    return _tool_err({"ok": False, "error": "collab_posts_list handler not registered"})
+                qp_b: dict[str, Any] = {"blockers_only": "1"}
+                if arguments.get("scope"):
+                    qp_b["scope"] = str(arguments["scope"]).strip()
+                if arguments.get("limit") is not None:
+                    qp_b["limit"] = arguments["limit"]
+                if "include_resolved" in arguments and arguments["include_resolved"] is not None:
+                    raw_ir = arguments["include_resolved"]
+                    if isinstance(raw_ir, bool):
+                        if raw_ir:
+                            qp_b["include_resolved"] = "1"
+                    elif str(raw_ir).strip():
+                        qp_b["include_resolved"] = str(raw_ir).strip()
+                st, data = await _dispatch_internal(orig_request, "collab_posts_list", "GET", "/v1/collab/posts", query_params=qp_b)
             elif act == "resume":
                 if "collab_resume" not in handlers:
                     return _tool_err({"ok": False, "error": "collab_resume handler not registered"})
@@ -2270,7 +2409,7 @@ def build_mcp_and_oauth_routes(
                     return _tool_err({"ok": False, "error": "collab_posts_create handler not registered"})
                 body_p = {
                     k: arguments[k]
-                    for k in ("body", "scope", "thread_id", "kind", "to_author", "refs", "worktree_path", "branch", "ttl_hours", "node", "visibility")
+                    for k in ("body", "scope", "thread_id", "kind", "to_author", "refs", "worktree_path", "branch", "ttl_hours", "node", "visibility", "structured", "require_structured")
                     if k in arguments and arguments[k] is not None
                 }
                 st, data = await _dispatch_internal(orig_request, "collab_posts_create", "POST", "/v1/collab/posts", json_body=body_p)
@@ -2298,7 +2437,7 @@ def build_mcp_and_oauth_routes(
                 st, data = await _dispatch_internal(orig_request, "collab_leases_release", "POST", "/v1/collab/leases/release", json_body=body_rl)
             else:
                 return _tool_err(
-                    {"ok": False, "error": f"Invalid collab_board action: {act!r} (expected read, post, resume, threads, claim_lease, release_lease, or leases)"}
+                    {"ok": False, "error": f"Invalid collab_board action: {act!r} (expected read, post, resume, threads, blockers, claim_lease, release_lease, or leases)"}
                 )
         else:
             if mcp_hub is not None:
@@ -2451,7 +2590,7 @@ def build_mcp_and_oauth_routes(
         if hub_text:
             parts.append(hub_text)
             parts.append(
-                "Bridged MCP Hub calls >40s auto-promote to background hub_* jobs without cancelling; poll via job_status(wait_sec=25) or pass wait_sec=0 to mcp_hub_call."
+                "Bridged MCP Hub calls >40s auto-promote to background hub_* jobs without cancelling; poll via job_status(wait_sec=15) or pass wait_sec=0 to mcp_hub_call."
             )
 
         spec_includes = "['tree','git','runtime','ports','hub','memory']" if eff_builtin_memory else "['tree','git','runtime','ports','hub']"
@@ -2518,7 +2657,7 @@ def build_mcp_and_oauth_routes(
         else:
             parts.append(
                 "Edit with files_patch(verify='...', rollback_on_fail=true) / files_write / files_move / files_delete; "
-                "roll back via checkpoints_manage; run tools via exec_tool(compact=true) or job_submit/job_status(wait_sec=25)."
+                "roll back via checkpoints_manage; run tools via exec_tool(compact=true) or job_submit(wait_sec=25)/job_status(wait_sec=15)."
             )
             if st.get("is_broad_workspace"):
                 target_lbl = "memory_manage/collab_board" if eff_builtin_memory else "collab_board"
@@ -2606,7 +2745,7 @@ def build_mcp_and_oauth_routes(
             return ({"jsonrpc": "2.0", "id": req_id, "result": result} if has_id else None), session_id, neg_ver
 
         if method == "tools/list":
-            st = _runtime_state()
+            st = _capability_state()
             principal = _get_request_principal(orig_request)
             eff_defs = _build_effective_tool_defs(st, principal=principal)
             return ({"jsonrpc": "2.0", "id": req_id, "result": {"tools": eff_defs}} if has_id else None), None, None
@@ -2695,7 +2834,7 @@ def build_mcp_and_oauth_routes(
         if not ok:
             assert err is not None
             return _mcp_auth_challenge(request, err)
-        if _runtime_state().get("setup_required"):
+        if _capability_state().get("setup_required"):
             audit_event(client_ip(request), "POST", "/mcp", 503, {"reason": "setup_required"})
             return _no_store_json(
                 {
@@ -2792,7 +2931,10 @@ def build_mcp_and_oauth_routes(
 
         accept_hdr = (request.headers.get("accept") or "").lower()
         wants_sse = "text/event-stream" in accept_hdr
-        if progress_token is not None and wants_sse:
+        is_sse_progress = bool(progress_token is not None and wants_sse)
+        if hasattr(request, "state"):
+            request.state.mcp_sse_progress = is_sse_progress
+        if is_sse_progress:
             tool_label = str((payload.get("params") or {}).get("name") or "tool")[:64]
             if existing_sid:
                 out_headers["Mcp-Session-Id"] = existing_sid
@@ -3144,13 +3286,13 @@ def build_mcp_and_oauth_routes(
         audit_event=audit_event,
         allow_shell=allow_shell,
         read_only=read_only,
-        get_runtime_state=_runtime_state,
+        get_runtime_state=_capability_state,
         tool_count_fn=lambda sh, ro, desk: len(
             list_effective_tool_names(
                 allow_shell=sh,
                 read_only=ro,
                 allow_desktop_handoff=desk,
-                builtin_memory=bool(_runtime_state().get("builtin_memory_enabled", True)),
+                builtin_memory=bool(_capability_state().get("builtin_memory_enabled", True)),
             )
         ),
     )

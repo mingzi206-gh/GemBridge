@@ -8,7 +8,9 @@
 
 [English](https://github.com/mingzi206-gh/GemBridge/blob/main/README.md) | **简体中文** | [安全策略](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md) | [更新日志](https://github.com/mingzi206-gh/GemBridge/blob/main/CHANGELOG.md)
 
-GemBridge 是一个本地远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 与 Bearer）和异步任务网关（`/v1/*`、`/jobs`），让 Gemini 网页端、Claude 网页端等云端 AI 通过 HTTPS 直接读写和运行你本机的代码仓库。
+GemBridge 是一个本地远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 与 Bearer）和异步任务网关（`/v1/*`、`/jobs`），让 **Gemini 网页端**、**Claude 网页端**、**Meta Muse** 等云端 AI 通过 HTTPS 直接读写和运行你本机的代码仓库。
+
+哪怕云端客户端没有 Windows / 桌面原生端、默认被关在碰不到 `localhost` 的云端虚拟机里（例如 Meta Muse 网页版），接入 GemBridge 后也能直接读写本机项目、跑测试命令、调用你电脑里已有的本地 `stdio` MCP；每次改文件前自动打快照，改崩一键回滚。
 
 无需购买域名，运行时只依赖 2 个 Python 包（`starlette`、`uvicorn`），自带纯本机回环控制面板，用于管理工作区范围、权限档位、2 分钟一次性配对码、文件快照和本机 `stdio` MCP 聚合。
 
@@ -17,8 +19,8 @@ GemBridge 是一个本地远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 与 Be
 ## 主要能力
 
 - **原生远程 MCP（`/mcp`）**：内置 MCP Streamable HTTP（`2025-11-25`，支持带 `progressToken` 的 `notifications/progress` SSE 进度保活流）、OAuth 2.1（PKCE S256、动态客户端注册、2 分钟一次性配对码、Refresh Token 家族吊销）以及静态 Bearer 鉴权。
-- **面向云端网页的交互提速**：支持单轮改代码 + 内联测试验证 + 失败自动回滚（`files_patch(..., verify="pytest ...", rollback_on_fail=true)`，自动探测项目 `.venv` 并带 `sha256` 并发守卫）、框架感知测试/构建日志智能压缩（`compact=true`）、批量检索（`files_search_batch`，单次并发 1 到 8 个查询）、单轮环境定向（`workspace_spec(include=["tree", "git", "runtime", "ports", "hub", "memory"])`）、事件驱动智能长等待（最长 25 秒）并拦截纯 `sleep` 空等。
-- **内置零依赖长期记忆与多客户端跨端协同**：内置纯标准库 SQLite WAL + FTS5 共享记忆（`memory_manage`，3 层渐进读取、人类置顶铁律、防密钥写入；检测到本机已有 `magpie-memory`/`mem0` 等外置记忆 MCP 时自动提示一键让位防分裂），并提供多客户端 / 多 Agent 协作板（`collab_board`）、建议性文件租约、OAuth 客户端别名及后台自动黑匣子轨迹（`activity_trail`），支持 Web 端架构评审与本地 CLI / IDE 落地之间 1 轮无损交接。
+- **面向云端网页的交互提速**：支持单轮改代码 + 内联测试验证 + 失败自动回滚（`files_patch(..., verify="pytest ...", rollback_on_fail=true)`，自动探测项目 `.venv` 并带 `sha256` 并发守卫）、框架感知测试/构建/终端日志智能压缩（`compact=true`，脱敏后压缩，同时保持 `files_read`/`files_patch` 严格无损）、批量检索（`files_search_batch`，单次并发 1 到 8 个查询）、内存缓存 `tools/list`、单轮环境定向（`workspace_spec(include=["tree", "git", "runtime", "ports", "hub", "memory"])`）、事件驱动智能长等待并拦截纯 `sleep` 空等。
+- **内置零依赖长期记忆与多客户端跨端协同**：内置纯标准库 SQLite WAL + FTS5 共享记忆（`memory_manage`，3 层渐进读取、人类置顶铁律、防密钥写入；检测到本机已有 `magpie-memory`/`mem0` 等外置记忆 MCP 时自动提示一键让位防分裂），并提供多客户端 / 多 Agent 协作板（`collab_board`，含可选结构化阻塞收件箱 `action="blockers"` 与验证门禁）、建议性文件租约、OAuth 客户端别名及后台自动黑匣子轨迹（`activity_trail`），支持 Web 端架构评审与本地 CLI / IDE 落地之间 1 轮无损交接。
 - **本机控制面板（`/ui`）**：仅限本机回环访问（`http://127.0.0.1:8787/ui`，任何公网代理请求一律返回 `404`），支持可视化切换工作区、热切权限档位、管理 OAuth 客户端别名与 2 分钟配对码、发布人类监工置顶指令、查看后台进程和回滚文件改动。
 - **本地 MCP 聚合与 40 秒无感升格后台**：支持扫描并导入主流编辑器中的 `stdio` MCP 服务，补齐子 MCP `roots/list` 能力，提供一键预设与 `直出`/`目录` 分流；超过 40 秒的慢调用自动无感升格为 `hub_*` 后台任务并通过统一 `job_status` 单份去重取回，彻底告别 60 秒网页超时。
 - **自动快照与边界隔离**：每次文件修改前自动留存快照并支持查看 Diff 与回滚；默认隔离 `.env`、`.ssh`、私钥证书、系统核心目录、本机高危控制端口（CDP/代理/GUI）与 `~/.local-agent-gateway`，并对工具输出与 `Set-Cookie`/`Authorization` 响应头强制脱敏。
@@ -33,10 +35,14 @@ GemBridge 是一个本地远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 与 Be
 # 免安装直接体验（推荐快速上手）
 uvx gembridge up --workspace /path/to/your/code
 
+# 可选：启用带安全加固的 .xlsx / .docx / .pdf 读写支持（office_read / office_write）
+uvx "gembridge[office]" up --workspace /path/to/your/code
+
 # 或通过 pip / uv tool 持久化安装（日常使用与注册系统后台服务推荐）
-pip install gembridge
+pip install gembridge                 # 核心版（仅 2 依赖：starlette + uvicorn）
+pip install "gembridge[office]"       # 可选扩展：增加 openpyxl、python-docx、pypdf
 gembridge up                                            # 首次无配置时打开本机 /ui 初始化引导
-gembridge up --workspace /path/to/your/code             # 全能开发模式（默认，24 工具）
+gembridge up --workspace /path/to/your/code             # 全能开发模式（默认，24 工具；装 [office] 为 26）
 gembridge up --workspace /path/to/your/code --standard  # 标准平衡模式（22 工具，无自由终端）
 gembridge up --workspace /path/to/your/code --read-only # 只读审计模式（15 个只读工具）
 ```
@@ -69,10 +75,15 @@ gembridge up --workspace /path/to/your/code --read-only # 只读审计模式（1
 
 ## 连接客户端
 
-1. 从终端输出或 `http://127.0.0.1:8787/ui` 复制 HTTPS `/mcp` 地址。
-2. 在 Gemini 网页端、Claude 网页端、Cursor、Claude Code、Antigravity 或 VS Code 中添加自定义 MCP。
+1. 从终端输出或 `http://127.0.0.1:8787/ui` 复制 HTTPS `/mcp` 地址（例如 `https://<your-host>.ts.net/mcp`）。
+2. 在 **Gemini 网页端**、**Claude 网页端**、**Meta Muse**（无 Windows 原生客户端也可直接接管本机项目与本地 `stdio` MCP）、**Cursor**、**Claude Code**、**Antigravity** 或 **VS Code** 中添加自定义 MCP。
 3. **OAuth 2.1 网页端客户端（推荐配对码）**：执行 `gembridge pair` 或在 `/ui` 点击「生成 2 分钟配对码」，在本地授权页填入 8 位一次性 `XXXX-XXXX` 配对码即可完成授权，无需把主 Token 粘贴进浏览器表单（同时也兼容直接粘贴主 `TASK_GATEWAY_TOKEN`）。
 4. **Bearer 客户端**：配置请求头 `Authorization: Bearer <TASK_GATEWAY_TOKEN>`（可通过 `gembridge token` 静默复制到剪贴板）。
+
+> [!IMPORTANT]
+> **Gemini 网页端激活提示（常见踩坑）**：在 Gemini Developer Mode 看到 `Live schema N / N tools` 说明 OAuth 与 `/mcp` 已经连上，但 **Gemini 网页端不会把自定义 MCP 自动挂载到已有旧对话或未点名的普通对话中**。请**新开一个对话**，在输入框里先输入 **`@Gembridge`**（对应你配置的连接器名称）选中它，或在自定义 Gem 中勾选启用该连接器，再发送指令，例如：
+> `@Gembridge 先调用 workspace_spec 和 files_list 查看我当前的工作区目录`
+> 可同时对照 Developer Mode 的 **Event log** 标签页与本机 `http://127.0.0.1:8787/ui` 活动日志确认调用是否送达本机；如果能读但无法写入，请在 `/ui` 检查模式是否为 **Power** / **Standard**（非只读）且右上角「暂停写入」处于关闭状态。
 
 **纯 HTTP Gemini 定时任务（`local-architect` Skill）**：`~/.local-agent-gateway/generated/local-architect-skill.md` 文件仅在**源码克隆目录**执行 `python init.py --workspace /path/to/your/code` 时生成（PyPI 安装包直接运行 `gembridge up` 不会生成该文件，也可直接从仓库复制 [`templates/local-architect-skill.tmpl.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/templates/local-architect-skill.tmpl.md)）。将其创建为名为 `local-architect` 的 Skill，并在对话中私下提供 Token（不要写进 Skill 正文）。
 
@@ -95,6 +106,8 @@ gembridge up --workspace /path/to/your/code --read-only # 只读审计模式（1
 - **扩展目录（`@mount`）**：可在 `/ui` 可视化添加，或配置 `TASK_GATEWAY_EXTRA_ROOTS=docs:ro=/path/to/docs;libs:rw=/path/to/libs`，通过 `@docs/...`、`@libs/...` 访问并独立控制只读/读写。
 - **整盘与根目录权限（按需开启，默认关闭）**：默认关闭以防误扫系统盘。在 `/ui` 开启 `TASK_GATEWAY_ALLOW_BROAD_ROOTS` 后可挂载全部本地磁盘或选择盘符根目录；控制目录、密钥文件及系统核心目录（`C:\Windows`、`Program Files`、`/proc`、`/sys`、`/dev`、`/etc`、`/usr`、`/System`、`/Library`）始终保持隔离。
 - **本机桌面交接（按需开启，默认关闭）**：默认关闭（`TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=0`）。手动开启后仅在 `power`/`standard` 模式下额外暴露 1 个 `desktop_handoff` 工具，支持打开安全 `http(s)` 链接、用系统默认程序打开工作区内非可执行文件、限频桌面通知及写入剪贴板；读取剪贴板（16 KiB 上限且强制脱敏）需单独再开启 `TASK_GATEWAY_ALLOW_CLIPBOARD_READ=1`。
+- **可选 `[office]` 办公文档扩展（`office_read` / `office_write`）**：安装 `gembridge[office]` 后即可安全读写 `.xlsx`/`.docx` 及只读解析 `.pdf`，内置防解压炸弹、OOXML `.rels`/`[Content_Types].xml` 校验（放行正常 `http`/`https`/`mailto` 超链接）、Excel 公式/DDE 防护与二进制快照回滚；`power`/`standard` 下新增 2 个工具（`readonly` 下 1 个只读工具），核心保持纯 2 依赖不变。
+- **本机 `gateway.env` 进阶调优**：支持仅限本机配置、严格末尾追加的 `TASK_GATEWAY_EXTRA_PATH`（排在 `ctx.bin_dir` 与系统 `PATH` 之后，实时拦截工作区/`@mount`/控制目录/临时目录/全局可写目录）以在 `shell_exec` 与 `job_submit(tool="shell")` 中调用用户态 CLI；并支持硬上限钳制的 `TASK_GATEWAY_MAX_READ_LINES`（`100..2000`，默认 `800`）与 `TASK_GATEWAY_MAX_OUTPUT_CHARS`（`4000..80000`，默认 `32000`）。
 - **紧急暂停写入**：在 `/ui` 打开「暂停写入」后，所有远端修改请求立即返回 `423 Locked`。
 
 ## 本地 MCP 聚合
@@ -132,7 +145,7 @@ GemBridge 可以把你本机已装的 `stdio` MCP 服务统一聚合并通过同
 | `gateway/mcp_server.py` | 原生 MCP Streamable HTTP（`/mcp`）、SSE 工具变更推送、OAuth 2.1 PKCE/DCR 与 2 分钟配对码 |
 | `gateway/mcp_hub.py` | 纯标准库 `stdio` MCP 聚合器、多客户端发现、一键预设、`direct`/`catalog` 分流与 48 KB 预算 |
 | `gateway/local_ui.py` 与 `ui_assets/` | 零构建依赖的纯本机控制面板（`/ui`），强制代理头 `404` 拦截、CSRF 与 nonce CSP |
-| `gateway/code_tools.py` 与 `runtime_extras.py` | 保留原换行符/BOM 且失败回滚的多文件补丁、代码大纲、变更快照与持久后台进程池 |
+| `gateway/code_tools.py`、`office_ops.py`、`vision_bridge.py`、`runtime_extras.py` | 保留原换行符/BOM 且失败回滚的多文件补丁、可选加固版 `[office]` 读写、纯标准库视觉/系统 OCR 兜底、变更快照与持久后台进程池 |
 | `gateway/desktop_bridge.py` | 按需开启的本机桌面交接桥（安全打开链接/非可执行文件、限频通知与剪贴板） |
 | `gateway/cli.py`、`doctor.py`、`service.py`、`task_gateway_ctl.py` | 统一 `gembridge` CLI、本地诊断、跨平台后台服务管理与进程树守护 |
 | `gateway/session_sync.py` 与 `wt.py` | SQLite WAL 跨端会话同步（`ACTIVE_SESSIONS.md`）与防冲突 Git Worktree 管理 |
@@ -174,4 +187,4 @@ python verify.py --public-url https://YOUR-PUBLIC-URL
 
 ---
 
-*GemBridge 为独立开源项目，与 Google、Anthropic 或任何 AI 服务提供商均无隶属、赞助或背书关系。*
+*GemBridge 为独立开源项目，与 Google、Anthropic、Meta 或任何 AI 服务提供商均无隶属、赞助或背书关系。*
