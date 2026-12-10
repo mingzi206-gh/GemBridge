@@ -1,0 +1,932 @@
+"""MCP tool schemas, optional toolset catalogs, and token-budget helpers."""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+from typing import TYPE_CHECKING, Any
+
+from .. import office_ops
+
+if TYPE_CHECKING:
+    from . import MCPServerRuntime
+
+
+MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "workspace_spec",
+        "description": "Return workspace root, OS/shell dialect, search engine, tools, and limits; pass include for 1-shot orientation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include": {
+                    "type": "array",
+                    "maxItems": 6,
+                    "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub", "memory"]},
+                    "description": "Concurrent sections: tree, git, runtime, ports, hub, memory.",
+                },
+                "tree_max_entries": {"type": "integer", "minimum": 10, "maximum": 120},
+                "project": {"type": "string", "description": "Scope name for memory section."},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Workspace Spec", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "files_list",
+        "description": "List files and directories inside workspace or @mount (skips git internals, secrets, caches, build dirs).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "default": "."},
+                "depth": {"type": "integer", "minimum": 1, "maximum": 4, "default": 2},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "List Workspace Files", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "files_glob",
+        "description": "Recursively match workspace or @mount paths by glob pattern while skipping git internals, secrets, and build dirs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Glob e.g. '**/*.py' or 'src/**/*.{ts,tsx}'."},
+                "path": {"type": "string", "default": "."},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
+            },
+            "required": ["pattern"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Glob Workspace Files", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "files_search",
+        "description": "Search workspace text files by regex (rg or Python fallback); prefer files_search_batch for multiple queries.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Regex pattern."},
+                "path": {"type": "string", "default": "."},
+                "glob": {"type": "string", "default": ""},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "case_sensitive": {"type": "boolean", "default": True},
+                "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "default": "content"},
+                "context_lines": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0},
+            },
+            "required": ["pattern"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Search Workspace Files", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "files_search_batch",
+        "description": "Run 1 to 8 concurrent workspace search, glob, or outline queries in one MCP roundtrip with shared budget.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "queries": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "type": {"type": "string", "enum": ["search", "glob", "outline"], "default": "search"},
+                            "pattern": {"type": "string"},
+                            "path": {"type": "string", "default": "."},
+                            "glob": {"type": "string", "default": ""},
+                            "max_results": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30},
+                            "max_symbols": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
+                            "case_sensitive": {"type": "boolean"},
+                            "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "default": "content"},
+                            "context_lines": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "max_total_chars": {"type": "integer", "minimum": 2000, "maximum": 120000, "default": 60000},
+            },
+            "required": ["queries"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Batch Search/Glob/Outline", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "files_outline",
+        "description": "Extract classes, functions, methods, headings, or keys with exact line numbers before reading large files.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "max_symbols": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Outline Code Symbols", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "files_read",
+        "description": "Read a text line slice or exact symbol inside workspace or @mount (up to 800 lines/call; paginated, lossless, redacted).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "symbol": {"type": "string", "description": "Optional class/function/heading name."},
+                "start_line": {"type": "integer", "minimum": 1, "default": 1},
+                "end_line": {"type": "integer", "minimum": 1, "default": 200},
+                "line_numbers": {"type": "boolean", "default": False, "description": "Prefix lines with 'L<n>: '."},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Read File Slice", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "files_read_batch",
+        "description": "Read up to 10 workspace file slices or symbols in one roundtrip (2000 lines total budget, lossless, secret-redacted).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "symbol": {"type": "string"},
+                            "start_line": {"type": "integer", "minimum": 1, "default": 1},
+                            "end_line": {"type": "integer", "minimum": 1, "default": 120},
+                            "line_numbers": {"type": "boolean"},
+                        },
+                        "required": ["path"],
+                        "additionalProperties": False,
+                    },
+                },
+                "line_numbers": {"type": "boolean", "default": False},
+            },
+            "required": ["items"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Batch Read File Slices", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "files_read_image",
+        "description": "Read a workspace or @mount image (PNG/JPEG/WebP/GIF, <=4 MiB) as MCP image content plus dimensions; supports ocr=true and /ui vision fallback.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "question": {"type": "string", "description": "Question for configured vision fallback."},
+                "describe": {"type": "boolean", "description": "Force/skip configured vision fallback."},
+                "ocr": {"type": "boolean", "default": False, "description": "Run local offline OS OCR (zero API key)."},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Read Workspace Image", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "files_patch",
+        "description": "Apply exact surgical edits to one file (path+edits) or atomically across up to 20 files (files), with optional inline verify and rollback_on_fail.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Single-file relative or '@mount/...' path."},
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "target": {"type": "string"},
+                            "replacement": {"type": "string"},
+                            "replace_all": {"type": "boolean", "default": False},
+                        },
+                        "required": ["target", "replacement"],
+                        "additionalProperties": False,
+                    },
+                },
+                "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "description": "Multi-file atomic batch (up to 20 files).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "edits": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "target": {"type": "string"},
+                                        "replacement": {"type": "string"},
+                                        "replace_all": {"type": "boolean", "default": False},
+                                    },
+                                    "required": ["target", "replacement"],
+                                    "additionalProperties": False,
+                                },
+                            },
+                        },
+                        "required": ["path", "edits"],
+                        "additionalProperties": False,
+                    },
+                },
+                "verify": {"description": "Post-patch check: command string (e.g. 'pytest -q') or {tool, args, cwd}."},
+                "verify_cwd": {"type": "string", "default": "."},
+                "verify_timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
+                "rollback_on_fail": {"type": "boolean", "default": False, "description": "Auto-restore pre-patch checkpoint if verify fails."},
+                "compact": {"type": "boolean", "default": True},
+                "max_verify_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Patch Workspace File(s)", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "files_write",
+        "description": "Create or overwrite a UTF-8 text file inside workspace (<=2 MiB; set overwrite=true to replace existing).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "overwrite": {"type": "boolean", "default": False},
+            },
+            "required": ["path", "content"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Write Workspace File", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "files_move",
+        "description": "Move or rename a file or directory inside workspace (jailed src/dst; refuses overwriting dirs or protected files).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "src": {"type": "string"},
+                "dst": {"type": "string"},
+                "overwrite": {"type": "boolean", "default": False},
+            },
+            "required": ["src", "dst"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Move/Rename Workspace File", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "files_delete",
+        "description": "Delete a file, empty dir (allow_empty_dir=true), or directory tree (recursive=true, auto-checkpointed) inside workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "allow_empty_dir": {"type": "boolean", "default": False},
+                "recursive": {"type": "boolean", "default": False},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Delete Workspace File", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "local_http_check",
+        "description": "Probe a localhost HTTP dev server (ports 1024..65535); blocks control ports, disables redirects, redacts secrets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
+                "path": {"type": "string", "default": "/"},
+                "method": {"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], "default": "GET"},
+                "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+                "body": {"description": "JSON or string body (<=64 KiB)."},
+                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 15, "default": 5},
+            },
+            "required": ["port"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Probe Local Dev Server", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "exec_tool",
+        "description": "Run a short allowlisted tool (<=30s): git (guarded push in Power mode), rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt; use job_submit for >15s.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool": {
+                    "type": "string",
+                    "enum": ["git", "rg", "pytest", "python_check", "npm_test", "bun_test", "go_test", "cargo_check", "session_sync", "wt"],
+                },
+                "args": {"type": "array", "items": {"type": "string"}, "default": []},
+                "cwd": {"type": "string", "default": "."},
+                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
+                "compact": {"type": "boolean", "default": False, "description": "Compact verbose test/build output."},
+                "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
+            },
+            "required": ["tool"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Run Allowlisted Tool", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "job_submit",
+        "description": "Submit a long-running allowlisted command asynchronously (<=600s); pass wait_sec=25 (0..25) to long-poll instead of sleeping.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool": {
+                    "type": "string",
+                    "enum": ["git", "rg", "pytest", "python_check", "npm_test", "bun_test", "go_test", "cargo_check", "session_sync", "wt"],
+                },
+                "args": {"type": "array", "items": {"type": "string"}, "default": []},
+                "cwd": {"type": "string", "default": "."},
+                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 600, "default": 300},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0},
+                "compact": {"type": "boolean", "default": False},
+                "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
+            },
+            "required": ["tool"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Submit Async Job", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "job_status",
+        "description": "Poll live status and redacted output of an async job (wait_sec up to 25 with SSE, clamped to 15 on non-streaming POST /mcp); supports offset deltas and compact=true.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+                "tail_chars": {"type": "integer", "minimum": 100, "maximum": 32000},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0},
+                "stdout_offset": {"type": "integer", "minimum": 0},
+                "stderr_offset": {"type": "integer", "minimum": 0},
+                "compact": {"type": "boolean", "default": False},
+                "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Get Async Job Status", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "job_list",
+        "description": "List recent asynchronous background jobs in this gateway.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "List Async Jobs", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "job_cancel",
+        "description": "Cancel a queued or running asynchronous background job.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Cancel Async Job", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "checkpoints_manage",
+        "description": "List, inspect diffs, or atomically restore automatic pre-mutation file checkpoints.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "diff", "restore"]},
+                "cp_id": {"type": "string", "description": "Required for diff/restore."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Manage File Checkpoints", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "memory_manage",
+        "description": "Manage persistent local memory across sessions ('global' or 'project:<name>'); save only approved rules, decisions, or pitfalls (never secrets; pinned rules are read-only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["search", "get", "save", "delete", "stats"]},
+                "query": {"type": "string"},
+                "ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20},
+                "id": {"type": "string"},
+                "title": {"type": "string"},
+                "content": {"type": "string"},
+                "summary": {"type": "string"},
+                "scope": {"type": "string", "description": "'global' or 'project:<name>'."},
+                "kind": {"type": "string", "enum": ["rule", "preference", "decision", "fact", "pitfall"]},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "tag": {"type": "string"},
+                "author": {"type": "string"},
+                "pinned": {"type": "boolean"},
+                "since_seq": {"type": "integer", "minimum": 0},
+                "status": {"type": "string", "enum": ["active", "archived", "superseded", "all"], "default": "active"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "include_content": {"type": "boolean", "default": False},
+                "max_total_chars": {"type": "integer", "minimum": 500, "maximum": 64000, "default": 16000},
+                "supersede_id": {"type": "string"},
+                "ttl_hours": {"type": "number", "minimum": 0.1, "maximum": 8760},
+                "hard": {"type": "boolean", "default": False},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Manage Persistent Memory", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "collab_board",
+        "description": "Multi-client/multi-agent collab board and advisory file leases (read, post, resume, threads, blockers, claim/release leases); optional structured gate via require_structured=true.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["read", "post", "resume", "threads", "blockers", "claim_lease", "release_lease", "leases"],
+                },
+                "body": {"type": "string"},
+                "scope": {"type": "string", "description": "'global' or 'project:<name>'."},
+                "thread_id": {"type": "string"},
+                "kind": {"type": "string", "enum": ["handoff", "finding", "question", "directive", "claim", "done", "blocked"]},
+                "to_author": {"type": "string"},
+                "refs": {"type": "array", "items": {"type": "string"}},
+                "worktree_path": {"type": "string"},
+                "branch": {"type": "string"},
+                "ttl_hours": {"type": "number", "minimum": 1, "maximum": 720},
+                "structured": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "blocked: blocked_by/unblocked_by/advances_while_blocked; done: diff/tests/risks/next_step.",
+                },
+                "require_structured": {"type": "boolean", "default": False},
+                "since_seq": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "ttl_sec": {"type": "integer", "minimum": 60, "maximum": 3600, "default": 600},
+                "note": {"type": "string"},
+                "takeover": {"type": "boolean", "default": False},
+                "lease_id": {"type": "string"},
+                "all_mine": {"type": "boolean", "default": False},
+                "include_expired": {"type": "boolean", "default": False},
+                "include_resolved": {"type": "boolean", "default": False},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Multi-Agent Collab Board", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    },
+]
+
+MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
+    "name": "shell_exec",
+    "description": "Run a short workspace-jailed shell command (<=30s, Power mode only, sanitized env & redacted output); use job_submit(tool='shell') for >15s.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "command": {"type": "string"},
+            "cwd": {"type": "string", "default": "."},
+            "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
+            "compact": {"type": "boolean", "default": False, "description": "Post-redaction output compaction (default false is lossless)."},
+            "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
+        },
+        "required": ["command"],
+        "additionalProperties": False,
+    },
+    "annotations": {"title": "Run Shell Command (Opt-In)", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+}
+
+
+MCP_PROC_TOOL_DEFINITION: dict[str, Any] = {
+    "name": "proc_manage",
+    "description": "Manage long-lived workspace background processes (dev servers, watchers, REPLs) in Power mode with ready_pattern/wait_port and wait_sec long-polling.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["start", "read", "write", "list", "stop"]},
+            "command": {"type": "string"},
+            "cwd": {"type": "string", "default": "."},
+            "label": {"type": "string", "default": ""},
+            "proc_id": {"type": "string"},
+            "input": {"type": "string", "default": ""},
+            "send_ctrl_c": {"type": "boolean", "default": False},
+            "cursor": {"type": "integer", "minimum": 0, "default": 0},
+            "max_chars": {"type": "integer", "minimum": 100, "maximum": 64000, "default": 16000},
+            "ready_pattern": {"type": "string", "default": ""},
+            "wait_port": {"type": "integer", "minimum": 0, "maximum": 65535, "default": 0},
+            "wait_timeout_sec": {"type": "number", "minimum": 0, "maximum": 15, "default": 0},
+            "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0},
+            "wait_pattern": {"type": "string", "default": ""},
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
+    "annotations": {"title": "Manage Background Processes (Power Mode)", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+}
+
+
+MCP_DESKTOP_HANDOFF_TOOL_DEFINITION: dict[str, Any] = {
+    "name": "desktop_handoff",
+    "description": "Opt-in local desktop handoff (open_url, non-exec open_file, notify, clipboard_write, opt-in clipboard_read) when enabled in /ui.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["open_url", "open_file", "notify", "clipboard_write", "clipboard_read"]},
+            "url": {"type": "string"},
+            "path": {"type": "string"},
+            "title": {"type": "string"},
+            "body": {"type": "string"},
+            "message": {"type": "string"},
+            "text": {"type": "string"},
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
+    "annotations": {"title": "Local Desktop Handoff (Opt-In)", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+}
+
+
+MCP_OFFICE_READ_TOOL_DEFINITION: dict[str, Any] = {
+    "name": "office_read",
+    "description": "Read workspace Excel (xlsx), Word (docx), or PDF documents (<=20 MiB, secret-redacted; ranges, paragraphs/tables, pages).",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "sheet": {"type": "string"},
+            "cell_range": {"type": "string", "description": "A1 cell/range e.g. 'A1:F50'."},
+            "max_rows": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200},
+            "max_cols": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            "include_paragraphs": {"type": "boolean", "default": True},
+            "include_tables": {"type": "boolean", "default": True},
+            "start_paragraph": {"type": "integer", "minimum": 0, "default": 0},
+            "max_paragraphs": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200},
+            "start_page": {"type": "integer", "minimum": 1, "default": 1},
+            "end_page": {"type": "integer", "minimum": 1},
+            "max_pages": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            "max_chars": {"type": "integer", "minimum": 500, "maximum": 32000, "default": 32000},
+        },
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+    "annotations": {"title": "Read Office or PDF Document", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+}
+
+
+MCP_OFFICE_WRITE_TOOL_DEFINITION: dict[str, Any] = {
+    "name": "office_write",
+    "description": "Create or atomically edit workspace Excel (xlsx) or Word (docx) documents with binary checkpoints (<=10 MiB; macros rejected).",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "create_if_missing": {"type": "boolean", "default": False},
+            "sheet": {"type": "string"},
+            "create_sheet": {"type": "boolean", "default": False},
+            "cells": {"type": "object", "description": "A1 coordinate map e.g. {'A1':'Item','B1':42}."},
+            "start_cell": {"type": "string", "default": "A1"},
+            "cell_range": {"type": "string"},
+            "values": {"type": "array", "items": {"type": "array"}},
+            "append_rows": {"type": "array", "items": {"type": "array"}},
+            "operations": {
+                "type": "array",
+                "items": {"type": "object"},
+                "description": ".docx ops: append_paragraph|replace_paragraph|insert_paragraph|delete_paragraph|replace_text|set_table_cell|append_table.",
+            },
+            "paragraphs": {"type": "array", "items": {"type": "string"}},
+            "tables": {"type": "array", "items": {"type": "array"}},
+        },
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+    "annotations": {"title": "Write or Edit Office Document", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+}
+
+
+OPTIONAL_TOOLSET_TOOLS: dict[str, tuple[str, ...]] = {
+    "collab": ("collab_board",),
+    "memory": ("memory_manage",),
+    "procs": ("proc_manage",),
+    "checkpoints": ("checkpoints_manage",),
+    "net": ("local_http_check",),
+    "office": ("office_read", "office_write"),
+}
+VALID_OPTIONAL_TOOLSETS: tuple[str, ...] = tuple(OPTIONAL_TOOLSET_TOOLS.keys())
+LITE_DISABLED_TOOLSETS: tuple[str, ...] = ("collab", "memory", "procs", "checkpoints", "net", "office")
+_TOOL_TO_OPTIONAL_TOOLSET: dict[str, str] = {
+    tname: ts
+    for ts, tools in OPTIONAL_TOOLSET_TOOLS.items()
+    for tname in tools
+}
+
+
+def normalize_disabled_toolsets(raw: Any, *, strict: bool = False) -> tuple[str, ...]:
+    """Parse and canonicalize disabled optional toolsets (order-normalized, unknown entries dropped or rejected)."""
+    items: list[str] = []
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        parts = [p.strip().lower() for p in re.split(r"[,;\s]+", raw) if p.strip()]
+        items.extend(parts)
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        for p in raw:
+            s = str(p or "").strip().lower()
+            if s:
+                items.append(s)
+    elif strict:
+        raise ValueError("disabled_toolsets must be a list or comma-separated string")
+    else:
+        return ()
+    seen: set[str] = set()
+    for it in items:
+        if it not in OPTIONAL_TOOLSET_TOOLS:
+            if strict:
+                raise ValueError(
+                    f"Unknown toolset {it!r} (valid optional toolsets: {', '.join(VALID_OPTIONAL_TOOLSETS)})"
+                )
+            continue
+        seen.add(it)
+    return tuple(ts for ts in VALID_OPTIONAL_TOOLSETS if ts in seen)
+
+
+V096_SLIMMING_SAVED_CHARS_PER_NATIVE_TOOL = 650
+
+
+def _compact_json(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def estimate_schema_tokens(defs: list[dict[str, Any]]) -> tuple[int, int]:
+    """Return (compact_json_chars, est_tokens) for a list of MCP tool definitions."""
+    chars = len(_compact_json(defs))
+    return chars, (chars + 3) // 4
+
+
+def compute_schema_saved_chars(
+    *,
+    full_native_count: int,
+    full_native_chars: int,
+    active_native_chars: int,
+) -> int:
+    """Compute sober per-turn native schema chars saved vs v0.9.6 baseline (excludes Hub catalog folding to avoid inflation)."""
+    slimming = max(0, int(full_native_count)) * V096_SLIMMING_SAVED_CHARS_PER_NATIVE_TOOL
+    toolsets = max(0, int(full_native_chars) - int(active_native_chars))
+    return slimming + toolsets
+
+
+def get_optional_toolset_schema_costs() -> dict[str, dict[str, int]]:
+    """Compute exact per-toolset schema char and estimated token savings."""
+    by_name: dict[str, dict[str, Any]] = {t["name"]: t for t in MCP_TOOL_DEFINITIONS}
+    by_name[MCP_SHELL_TOOL_DEFINITION["name"]] = MCP_SHELL_TOOL_DEFINITION
+    by_name[MCP_PROC_TOOL_DEFINITION["name"]] = MCP_PROC_TOOL_DEFINITION
+    by_name[MCP_DESKTOP_HANDOFF_TOOL_DEFINITION["name"]] = MCP_DESKTOP_HANDOFF_TOOL_DEFINITION
+    by_name[MCP_OFFICE_READ_TOOL_DEFINITION["name"]] = MCP_OFFICE_READ_TOOL_DEFINITION
+    by_name[MCP_OFFICE_WRITE_TOOL_DEFINITION["name"]] = MCP_OFFICE_WRITE_TOOL_DEFINITION
+    out: dict[str, dict[str, int]] = {}
+    for ts, tnames in OPTIONAL_TOOLSET_TOOLS.items():
+        subset = [by_name[n] for n in tnames if n in by_name]
+        chars, tok = estimate_schema_tokens(subset)
+        out[ts] = {"tools": len(subset), "chars": chars, "est_tokens": tok}
+    return out
+
+
+_MUTATING_MCP_TOOLS = frozenset(
+    {
+        "files_patch",
+        "files_write",
+        "files_move",
+        "files_delete",
+        "office_write",
+        "checkpoints_manage",
+        "job_submit",
+        "job_cancel",
+        "shell_exec",
+        "proc_manage",
+        "desktop_handoff",
+    }
+)
+
+
+def list_effective_tool_names(
+    *,
+    allow_shell: bool = False,
+    read_only: bool = False,
+    allow_desktop_handoff: bool = False,
+    builtin_memory: bool = True,
+    disabled_toolsets: tuple[str, ...] | list[str] = (),
+) -> list[str]:
+    disabled = set(normalize_disabled_toolsets(disabled_toolsets))
+    if not builtin_memory:
+        disabled.add("memory")
+    disabled_tools = {tname for ts in disabled for tname in OPTIONAL_TOOLSET_TOOLS.get(ts, ())}
+    names = [
+        t["name"]
+        for t in MCP_TOOL_DEFINITIONS
+        if (not read_only or t["name"] not in _MUTATING_MCP_TOOLS)
+        and t["name"] not in disabled_tools
+    ]
+    if allow_shell and not read_only:
+        names.append(MCP_SHELL_TOOL_DEFINITION["name"])
+        if MCP_PROC_TOOL_DEFINITION["name"] not in disabled_tools:
+            names.append(MCP_PROC_TOOL_DEFINITION["name"])
+    if allow_desktop_handoff and not read_only:
+        names.append(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION["name"])
+    if "office" not in disabled:
+        if office_ops.has_office_read_support():
+            names.append(MCP_OFFICE_READ_TOOL_DEFINITION["name"])
+        if not read_only and office_ops.has_office_write_support():
+            names.append(MCP_OFFICE_WRITE_TOOL_DEFINITION["name"])
+    return names
+
+
+def list_effective_native_tool_defs(
+    *,
+    allow_shell: bool = False,
+    read_only: bool = False,
+    allow_desktop_handoff: bool = False,
+    builtin_memory: bool = True,
+    disabled_toolsets: tuple[str, ...] | list[str] = (),
+) -> list[dict[str, Any]]:
+    """Return effective native MCP tool definition objects for schema telemetry calculations."""
+    allowed_names = set(
+        list_effective_tool_names(
+            allow_shell=allow_shell,
+            read_only=read_only,
+            allow_desktop_handoff=allow_desktop_handoff,
+            builtin_memory=builtin_memory,
+            disabled_toolsets=disabled_toolsets,
+        )
+    )
+    all_native = [
+        *MCP_TOOL_DEFINITIONS,
+        MCP_SHELL_TOOL_DEFINITION,
+        MCP_PROC_TOOL_DEFINITION,
+        MCP_DESKTOP_HANDOFF_TOOL_DEFINITION,
+        MCP_OFFICE_READ_TOOL_DEFINITION,
+        MCP_OFFICE_WRITE_TOOL_DEFINITION,
+    ]
+    return [t for t in all_native if t["name"] in allowed_names]
+
+
+def build_effective_tool_defs(rt: MCPServerRuntime, state: dict[str, Any]) -> list[dict[str, Any]]:
+    eff_ro = bool(state["read_only"])
+    eff_shell = bool(state["allow_shell"]) and not eff_ro
+    eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
+    eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
+    eff_disabled_toolsets = normalize_disabled_toolsets(state.get("disabled_toolsets"))
+    if not eff_builtin_memory and "memory" not in eff_disabled_toolsets:
+        eff_disabled_toolsets = normalize_disabled_toolsets((*eff_disabled_toolsets, "memory"))
+    eff_disabled_tools = {tname for ts in eff_disabled_toolsets for tname in OPTIONAL_TOOLSET_TOOLS.get(ts, ())}
+    eff_allowed = state.get("allowed_tools")
+    eff_max_read_lines = int(state.get("max_read_lines") or 800)
+    eff_max_batch_lines = int(state.get("max_batch_read_total_lines") or 2000)
+    eff_max_output_chars = int(state.get("max_output_chars") or 32000)
+    off_r = ("office" not in eff_disabled_toolsets) and office_ops.has_office_read_support()
+    off_w = ("office" not in eff_disabled_toolsets) and (not eff_ro) and office_ops.has_office_write_support()
+    hub_gen = rt.hub_cache_token()
+    cache_key = (
+        (
+            eff_ro,
+            eff_shell,
+            eff_desktop,
+            eff_builtin_memory,
+            eff_disabled_toolsets,
+            tuple(eff_allowed) if eff_allowed else None,
+            off_r,
+            off_w,
+            hub_gen,
+            eff_max_read_lines,
+            eff_max_batch_lines,
+            eff_max_output_chars,
+        )
+        if (rt.mcp_hub is None or hub_gen is not None) else None
+    )
+    if cache_key is not None:
+        with rt._tools_cache_lock:
+            hit = rt._tools_list_cache.get(cache_key)
+            if hit is not None:
+                return copy.deepcopy(hit)
+
+    defs = [
+        copy.deepcopy(t)
+        for t in MCP_TOOL_DEFINITIONS
+        if (not eff_ro or t["name"] not in _MUTATING_MCP_TOOLS)
+        and t["name"] not in eff_disabled_tools
+    ]
+    if eff_ro:
+        ro_tools = ["git", "rg", "session_sync", "wt"]
+        for td in defs:
+            if td["name"] == "exec_tool":
+                td["inputSchema"]["properties"]["tool"]["enum"] = ro_tools
+                td["annotations"]["readOnlyHint"] = True
+                td["annotations"]["destructiveHint"] = False
+                td["annotations"]["idempotentHint"] = True
+            elif td["name"] == "local_http_check":
+                td["inputSchema"]["properties"]["method"]["enum"] = ["GET", "HEAD"]
+                td["annotations"]["readOnlyHint"] = True
+                td["annotations"]["destructiveHint"] = False
+                td["annotations"]["idempotentHint"] = True
+            elif td["name"] == "memory_manage":
+                td["inputSchema"]["properties"]["action"]["enum"] = ["search", "get", "stats"]
+                td["annotations"]["readOnlyHint"] = True
+                td["annotations"]["destructiveHint"] = False
+                td["annotations"]["idempotentHint"] = True
+            elif td["name"] == "collab_board":
+                td["inputSchema"]["properties"]["action"]["enum"] = ["read", "resume", "threads", "blockers", "leases"]
+                td["annotations"]["readOnlyHint"] = True
+                td["annotations"]["destructiveHint"] = False
+                td["annotations"]["idempotentHint"] = True
+    else:
+        if eff_allowed:
+            tool_list = list(eff_allowed)
+            for td in defs:
+                if td["name"] in ("exec_tool", "job_submit"):
+                    td["inputSchema"]["properties"]["tool"]["enum"] = list(tool_list)
+        for td in defs:
+            if td["name"] == "local_http_check":
+                td["inputSchema"]["properties"]["method"]["enum"] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+                td["annotations"]["readOnlyHint"] = False
+                td["annotations"]["destructiveHint"] = False
+                td["annotations"]["idempotentHint"] = False
+        if eff_shell:
+            for td in defs:
+                if td["name"] in ("exec_tool", "job_submit"):
+                    enum_list = td["inputSchema"]["properties"]["tool"]["enum"]
+                    if "shell" not in enum_list:
+                        enum_list.append("shell")
+            defs.append(copy.deepcopy(MCP_SHELL_TOOL_DEFINITION))
+            if "procs" not in eff_disabled_toolsets:
+                defs.append(copy.deepcopy(MCP_PROC_TOOL_DEFINITION))
+        if eff_desktop:
+            defs.append(copy.deepcopy(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION))
+
+    for td in defs:
+        tname = td.get("name")
+        if tname == "files_read":
+            td["description"] = (
+                f"Read a text line slice or exact symbol inside workspace or @mount (up to {eff_max_read_lines} lines/call; "
+                "paginated, lossless, redacted)."
+            )
+        elif tname == "files_read_batch":
+            td["description"] = (
+                f"Read up to 10 workspace file slices or symbols in one roundtrip ({eff_max_batch_lines} lines total budget, "
+                "lossless, secret-redacted)."
+            )
+        elif tname == "job_status":
+            tail_prop = td.get("inputSchema", {}).get("properties", {}).get("tail_chars")
+            if isinstance(tail_prop, dict):
+                tail_prop["maximum"] = eff_max_output_chars
+
+    if off_r:
+        off_read_def = copy.deepcopy(MCP_OFFICE_READ_TOOL_DEFINITION)
+        mc_prop = off_read_def.get("inputSchema", {}).get("properties", {}).get("max_chars")
+        if isinstance(mc_prop, dict):
+            mc_prop["maximum"] = eff_max_output_chars
+            mc_prop["default"] = eff_max_output_chars
+        defs.append(off_read_def)
+    if off_w:
+        defs.append(copy.deepcopy(MCP_OFFICE_WRITE_TOOL_DEFINITION))
+
+    if rt.mcp_hub is not None:
+        list_fn = getattr(rt.mcp_hub, "list_exposed_tools", None)
+        if callable(list_fn):
+            try:
+                bridged = list_fn(read_only=eff_ro)
+                if isinstance(bridged, list):
+                    for btool in bridged:
+                        if not isinstance(btool, dict):
+                            continue
+                        if btool.get("name") == "mcp_hub_search":
+                            bcopy = copy.deepcopy(btool)
+                            schema = bcopy.setdefault("inputSchema", {"type": "object", "properties": {}})
+                            props = schema.setdefault("properties", {})
+                            if isinstance(props, dict) and "include_schema" not in props:
+                                props["include_schema"] = {
+                                    "type": "boolean",
+                                    "default": False,
+                                    "description": "Set true to include full JSON inputSchema for each matched tool (default false returns compact summaries).",
+                                }
+                            defs.append(bcopy)
+                        else:
+                            defs.append(copy.deepcopy(btool))
+            except Exception:
+                pass
+    if cache_key is not None:
+        with rt._tools_cache_lock:
+            if len(rt._tools_list_cache) >= 8:
+                rt._tools_list_cache.clear()
+            rt._tools_list_cache[cache_key] = copy.deepcopy(defs)
+    return defs

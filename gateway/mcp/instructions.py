@@ -1,0 +1,218 @@
+"""Turn-0 MCP initialize instructions builder with priority-preserving budget truncation."""
+
+from __future__ import annotations
+
+import os
+import sys
+from typing import TYPE_CHECKING, Any
+
+from .schemas import normalize_disabled_toolsets
+
+if TYPE_CHECKING:
+    from . import MCPServerRuntime
+
+
+MAX_INIT_INSTRUCTIONS_CHARS = 1400
+
+
+def _seg_priority(seg: str, idx: int) -> int:
+    if idx == 0:
+        return 0
+    if seg.startswith(("Power mode:", "NEVER run sleep", "READ-ONLY mode", "Workspace is a broad drive root")):
+        return 0
+    if seg.startswith(("Active handoff available", "Recent local activity detected")):
+        return 0
+    if "external memory" in seg.lower() or "auto-promote to background hub_* jobs" in seg:
+        return 1
+    if seg.startswith(("Edit with files_patch", "Orient in 1 call")):
+        return 2
+    return 3
+
+
+def build_initialize_instructions(rt: MCPServerRuntime, st: dict[str, Any]) -> str:
+    eff_ws = st["workspace_root"]
+    eff_ro = bool(st["read_only"])
+    eff_shell = bool(st["allow_shell"]) and not eff_ro
+    eff_desktop = bool(st.get("allow_desktop_handoff", False)) and not eff_ro
+    eff_builtin_memory = bool(st.get("builtin_memory_enabled", True))
+    eff_disabled_toolsets = normalize_disabled_toolsets(st.get("disabled_toolsets"))
+    eff_collab = "collab" not in eff_disabled_toolsets
+    eff_procs = "procs" not in eff_disabled_toolsets
+
+    raw_dialect = str(st.get("shell_dialect") or "").strip()
+    if raw_dialect and any(tok in raw_dialect.lower() for tok in ("powershell", "pwsh", "bash", "zsh", "sh", ";")):
+        dialect_str = raw_dialect
+    elif os.name == "nt":
+        dialect_str = "Windows PowerShell 5.1 (chain commands with ';', NOT '&&')"
+    elif sys.platform == "darwin":
+        dialect_str = "macOS zsh/bash"
+    else:
+        dialect_str = "Linux bash/sh"
+
+    parts: list[str] = [f"GemBridge local workspace MCP gateway for {eff_ws} ({dialect_str})."]
+
+    raw_mounts = st.get("mount_aliases")
+    mount_labels: list[str] = []
+    if isinstance(raw_mounts, list):
+        for item in raw_mounts[:10]:
+            if isinstance(item, dict):
+                al = str(item.get("alias") or "").strip().lstrip("@")
+                md = str(item.get("mode") or "rw").strip()
+                if al:
+                    mount_labels.append(f"@{al}({md})")
+            elif isinstance(item, str) and item.strip():
+                s_al = item.strip()
+                mount_labels.append(s_al if s_al.startswith("@") else f"@{s_al}")
+    elif isinstance(raw_mounts, dict):
+        for k, v in list(raw_mounts.items())[:10]:
+            al = str(k).strip().lstrip("@")
+            md = str(v).strip() if isinstance(v, str) else "rw"
+            if al:
+                mount_labels.append(f"@{al}({md})")
+    if mount_labels:
+        parts.append(f"Active mounts: {', '.join(mount_labels)}.")
+
+    hub_text = ""
+    raw_hub = st.get("hub_summary")
+    if isinstance(raw_hub, str) and raw_hub.strip():
+        hub_text = raw_hub.strip()
+    else:
+        hub_servers: list[dict[str, Any]] = []
+        if isinstance(raw_hub, list):
+            if all(isinstance(x, str) for x in raw_hub):
+                items_s = [x.strip() for x in raw_hub if x.strip()]
+                if items_s:
+                    extra = f" +{len(items_s) - 6} more" if len(items_s) > 6 else ""
+                    hub_text = f"MCP Hub: {', '.join(items_s[:6])}{extra}."
+            else:
+                hub_servers = [x for x in raw_hub if isinstance(x, dict)]
+        elif isinstance(raw_hub, dict) and isinstance(raw_hub.get("servers"), list):
+            hub_servers = [x for x in raw_hub["servers"] if isinstance(x, dict)]
+        elif rt.mcp_hub is not None:
+            sum_fn = getattr(rt.mcp_hub, "get_ui_summary", None)
+            if callable(sum_fn):
+                try:
+                    summary = sum_fn()
+                    if isinstance(summary, dict) and isinstance(summary.get("servers"), list):
+                        hub_servers = [x for x in summary["servers"] if isinstance(x, dict)]
+                except Exception:
+                    hub_servers = []
+        enabled_srv = [s for s in hub_servers if s.get("enabled", True)] if not hub_text else []
+        if enabled_srv:
+            descs: list[str] = []
+            has_cat = False
+            for s in enabled_srv[:6]:
+                sname = str(s.get("name") or "").strip()
+                smode = str(s.get("mode") or "direct").strip()
+                tcnt = s.get("tool_count")
+                if tcnt is None and isinstance(s.get("cached_tools"), list):
+                    tcnt = len(s["cached_tools"])
+                if smode == "catalog":
+                    has_cat = True
+                if sname:
+                    descs.append(f"{sname}({smode}{f', {tcnt}t' if tcnt is not None else ''})")
+            extra = f" +{len(enabled_srv) - 6} more" if len(enabled_srv) > 6 else ""
+            cat_hint = " (use mcp_hub_search/mcp_hub_call for catalog servers)" if has_cat else ""
+            if descs:
+                hub_text = f"MCP Hub: {', '.join(descs)}{extra}{cat_hint}."
+    if hub_text:
+        parts.append(hub_text)
+        parts.append(
+            "Bridged MCP Hub calls >40s auto-promote to background hub_* jobs without cancelling; poll via job_status(wait_sec=15) or pass wait_sec=0 to mcp_hub_call."
+        )
+
+    spec_includes = "['tree','git','runtime','ports','hub','memory']" if eff_builtin_memory else "['tree','git','runtime','ports','hub']"
+    parts.append(
+        f"Orient in 1 call via workspace_spec(include={spec_includes}); batch via files_search_batch / files_read_batch; use files_outline or files_read(symbol='...') on large files."
+    )
+    ext_mem_raw = st.get("external_memory_servers")
+    ext_mem = [str(x).strip() for x in ext_mem_raw if str(x).strip()] if isinstance(ext_mem_raw, list) else []
+    ext_mem_label = ", ".join(ext_mem[:3])
+    if eff_builtin_memory:
+        if ext_mem:
+            collab_suffix = " Use collab_board quietly for handoffs/reviews." if eff_collab else ""
+            parts.append(
+                f"External memory server(s) detected in MCP Hub ({ext_mem_label}): avoid split-brain dual writes (keep personal memory there or disable built-in memory in /ui).{collab_suffix}"
+            )
+        elif eff_collab:
+            parts.append(
+                "Persist approved rules/decisions via memory_manage; use collab_board quietly for handoffs, reviews, and advisory leases."
+            )
+        else:
+            parts.append("Persist approved rules/decisions via memory_manage.")
+    else:
+        if ext_mem:
+            collab_suffix = " Use collab_board quietly for cross-client handoffs, findings, and advisory leases." if eff_collab else ""
+            parts.append(
+                f"Built-in memory disabled (delegated to external memory MCP: {ext_mem_label}).{collab_suffix}"
+            )
+        elif eff_collab:
+            parts.append(
+                "Use collab_board quietly for cross-client handoffs, findings, and advisory leases."
+            )
+    beacon = st.get("handoff_beacon")
+    if eff_collab and isinstance(beacon, dict):
+        if beacon.get("has_handoff") and beacon.get("handoff_seq"):
+            h_seq = beacon["handoff_seq"]
+            h_auth = str(beacon.get("handoff_author") or "agent")[:48]
+            h_scope = str(beacon.get("handoff_scope") or "global")[:64]
+            h_age = int(beacon.get("handoff_age_min") or 0)
+            act_n = int(beacon.get("recent_activity_count") or 0)
+            parts.append(
+                f"Active handoff available (#{h_seq} by {h_auth} on {h_scope}, {h_age}m ago; {act_n} recent actions): "
+                "if the user asks to continue prior work, call collab_board(action='resume') first."
+            )
+        elif int(beacon.get("recent_activity_count") or 0) > 0:
+            act_n = int(beacon.get("recent_activity_count") or 0)
+            l_actor = str(beacon.get("last_actor") or "agent")[:48]
+            l_scope = str(beacon.get("last_scope") or "global")[:64]
+            l_age = int(beacon.get("last_age_min") or 0)
+            parts.append(
+                f"Recent local activity detected ({act_n} actions, latest by {l_actor} on {l_scope}, {l_age}m ago): "
+                "if the user asks to continue prior work, call collab_board(action='resume') first."
+            )
+    if eff_ro:
+        parts.append("READ-ONLY mode (writes/shell disabled).")
+    else:
+        parts.append(
+            "Edit with files_patch(verify='...', rollback_on_fail=true) / files_write / files_move / files_delete; "
+            "roll back via checkpoints_manage; run tools via exec_tool(compact=true) or job_submit(wait_sec=25)/job_status(wait_sec=15)."
+        )
+        if st.get("is_broad_workspace") and (eff_builtin_memory or eff_collab):
+            target_lbl = (
+                "memory_manage/collab_board"
+                if (eff_builtin_memory and eff_collab)
+                else ("memory_manage" if eff_builtin_memory else "collab_board")
+            )
+            parts.append(
+                f"Workspace is a broad drive root: pass explicit 'project:<repo>' scope to {target_lbl} (never bare drive)."
+            )
+        if eff_shell:
+            proc_seg = ", proc_manage(wait_sec=25, wait_pattern=...)" if eff_procs else ""
+            parts.append(
+                f"Power mode: shell_exec (<=30s), job_submit(tool='shell', wait_sec=25){proc_seg}. "
+                "NEVER run sleep; use wait_sec/wait_pattern."
+            )
+            d_clis = st.get("desktop_clis")
+            if isinstance(d_clis, list) and "agent-desktop" in d_clis:
+                parts.append("Desktop CLI on PATH: agent-desktop (quote '@ref' in PowerShell).")
+        else:
+            parts.append("NEVER run sleep; use job_submit/job_status wait_sec (<=25s).")
+        if eff_desktop:
+            parts.append("desktop_handoff enabled.")
+
+    joined = " ".join(parts)
+    if len(joined) > MAX_INIT_INSTRUCTIONS_CHARS:
+        # Drop lower-priority verbose segments first (keeping identity, handoff beacon,
+        # external-memory notice, broad-root guardrail, and Power mode / anti-sleep intact).
+        indexed = list(enumerate(parts))
+        # Greedily keep highest-priority segments within budget, then restore original order.
+        selected_idxs: set[int] = set()
+        used = 0
+        for idx_s, seg in sorted(indexed, key=lambda pair: (_seg_priority(pair[1], pair[0]), pair[0])):
+            add = len(seg) + (1 if selected_idxs else 0)
+            if used + add <= MAX_INIT_INSTRUCTIONS_CHARS:
+                selected_idxs.add(idx_s)
+                used += add
+        joined = " ".join(seg for idx_s, seg in indexed if idx_s in selected_idxs)[:MAX_INIT_INSTRUCTIONS_CHARS]
+    return joined

@@ -61,7 +61,7 @@ Changelog = "https://github.com/mingzi206-gh/GemBridge/releases"
 gembridge = "gateway.cli:main"
 
 [tool.setuptools]
-packages = ["gateway"]
+packages = ["gateway", "gateway.routes", "gateway.mcp"]
 include-package-data = false
 
 [tool.setuptools.package-data]

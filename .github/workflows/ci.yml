@@ -38,7 +38,7 @@ jobs:
           from pathlib import Path
 
           repo = Path.cwd()
-          py_files = sorted([repo / "init.py", repo / "verify.py", *(repo / "gateway").glob("*.py")])
+          py_files = sorted([repo / "init.py", repo / "verify.py", *(repo / "gateway").rglob("*.py")])
           tests_dir = repo / "tests"
           if tests_dir.is_dir():
               py_files.extend(sorted(tests_dir.rglob("*.py")))
@@ -153,7 +153,7 @@ jobs:
           from pathlib import Path
 
           repo = Path.cwd()
-          for p in sorted([repo / "init.py", repo / "verify.py", *(repo / "gateway").glob("*.py")]):
+          for p in sorted([repo / "init.py", repo / "verify.py", *(repo / "gateway").rglob("*.py")]):
               py_compile.compile(str(p), doraise=True)
 
           opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
