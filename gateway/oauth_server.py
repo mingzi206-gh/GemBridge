@@ -40,6 +40,8 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
+from . import mesh_security
+
 OAUTH_ACCESS_TTL_S = 86400  # 24 hours
 OAUTH_REFRESH_TTL_S = 30 * 86400  # 30 days
 OAUTH_REFRESH_GRACE_S = 10.0  # 10s multi-tab refresh rotation grace window
@@ -300,7 +302,9 @@ class OAuthStore:
                     client_name TEXT NOT NULL DEFAULT '',
                     redirect_host TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
-                    last_seen_at REAL NOT NULL
+                    last_seen_at REAL NOT NULL,
+                    allowed_nodes TEXT NOT NULL DEFAULT '["local"]',
+                    global_write INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS pairing_codes (
                     code_hash TEXT PRIMARY KEY,
@@ -323,6 +327,11 @@ class OAuthStore:
                 conn.execute("ALTER TABLE oauth_tokens ADD COLUMN rotated_at REAL NOT NULL DEFAULT 0")
             if "family_id" not in tcols:
                 conn.execute("ALTER TABLE oauth_tokens ADD COLUMN family_id TEXT NOT NULL DEFAULT ''")
+            gcols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_grants)").fetchall()}
+            if "allowed_nodes" not in gcols:
+                conn.execute("""ALTER TABLE oauth_grants ADD COLUMN allowed_nodes TEXT NOT NULL DEFAULT '["local"]'""")
+            if "global_write" not in gcols:
+                conn.execute("ALTER TABLE oauth_grants ADD COLUMN global_write INTEGER NOT NULL DEFAULT 0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_oauth_tokens_family ON oauth_tokens(family_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_oauth_grants_client ON oauth_grants(client_id)")
 
@@ -955,6 +964,8 @@ class OAuthStore:
                        t.family_id,
                        g.alias AS grant_alias,
                        g.client_name AS grant_client_name,
+                       g.allowed_nodes AS grant_allowed_nodes,
+                       g.global_write AS grant_global_write,
                        c.client_name AS client_name
                 FROM oauth_tokens t
                 LEFT JOIN oauth_grants g ON t.family_id != '' AND g.family_id = t.family_id
@@ -980,6 +991,14 @@ class OAuthStore:
                 principal_id = f"oauth:{family_id}"
                 raw_alias = str(row["grant_alias"] or "").strip()
                 alias = raw_alias or _auto_grant_alias(client_name, family_id)
+                raw_anodes = row["grant_allowed_nodes"]
+                allowed_nodes = list(
+                    mesh_security.parse_allowed_nodes_value(
+                        raw_anodes if raw_anodes is not None else '["local"]',
+                        default_local=True,
+                    )
+                )
+                global_write = bool(int(row["grant_global_write"] or 0))
                 should_touch = False
                 with self._lock:
                     last_touch = self._last_seen_touch.get(family_id, 0.0)
@@ -998,6 +1017,8 @@ class OAuthStore:
             else:
                 principal_id = f"oauth-client:{client_id}"
                 alias = _auto_grant_alias(client_name, client_id)
+                allowed_nodes = ["local"]
+                global_write = False
 
             return {
                 "principal_id": principal_id,
@@ -1006,6 +1027,8 @@ class OAuthStore:
                 "alias": alias,
                 "client_name": client_name,
                 "auth_kind": "oauth",
+                "allowed_nodes": allowed_nodes,
+                "global_write": global_write,
             }
         finally:
             conn.close()
@@ -1047,6 +1070,8 @@ class OAuthStore:
                    g.redirect_host,
                    g.created_at,
                    g.last_seen_at,
+                   g.allowed_nodes,
+                   g.global_write,
                    (SELECT COUNT(*) FROM oauth_tokens t
                     WHERE t.family_id = g.family_id
                       AND t.access_expires_at >= ?
@@ -1080,6 +1105,13 @@ class OAuthStore:
                     "created_at": float(r["created_at"]),
                     "last_seen_at": float(r["last_seen_at"]),
                     "active_tokens": int(r["active_tokens"]),
+                    "allowed_nodes": list(
+                        mesh_security.parse_allowed_nodes_value(
+                            r["allowed_nodes"] if r["allowed_nodes"] is not None else '["local"]',
+                            default_local=True,
+                        )
+                    ),
+                    "global_write": bool(int(r["global_write"] or 0)),
                 }
             )
         return grants
@@ -1105,6 +1137,7 @@ class OAuthStore:
                 row = conn.execute(
                     """
                     SELECT g.family_id, g.client_id, g.alias, g.client_name, g.redirect_host, g.created_at, g.last_seen_at,
+                           g.allowed_nodes, g.global_write,
                            (SELECT COUNT(*) FROM oauth_tokens t
                             WHERE t.family_id = g.family_id
                               AND t.access_expires_at >= ?
@@ -1131,6 +1164,85 @@ class OAuthStore:
                     "created_at": float(row["created_at"]),
                     "last_seen_at": float(row["last_seen_at"]),
                     "active_tokens": int(row["active_tokens"]),
+                    "allowed_nodes": list(
+                        mesh_security.parse_allowed_nodes_value(
+                            row["allowed_nodes"] if row["allowed_nodes"] is not None else '["local"]',
+                            default_local=True,
+                        )
+                    ),
+                    "global_write": bool(int(row["global_write"] or 0)),
+                }
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def set_grant_acl(
+        self,
+        family_id: str,
+        *,
+        allowed_nodes: list[str] | tuple[str, ...] | None = None,
+        global_write: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update per-grant allowed_nodes and/or global_write ACLs."""
+        fid = (family_id or "").strip()
+        if not fid:
+            raise ValueError("family_id is required.")
+        validated_nodes: list[str] | None = None
+        if allowed_nodes is not None:
+            validated_nodes = mesh_security.validate_allowed_nodes_strict(allowed_nodes)
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    """
+                    SELECT g.family_id, g.client_id, g.alias, g.client_name, g.redirect_host,
+                           g.created_at, g.last_seen_at, g.allowed_nodes, g.global_write,
+                           (SELECT COUNT(*) FROM oauth_tokens t
+                            WHERE t.family_id = g.family_id
+                              AND t.access_expires_at >= ?
+                              AND t.api_token_fp = ?
+                              AND t.rotated_at = 0) AS active_tokens
+                    FROM oauth_grants g
+                    WHERE g.family_id = ?
+                    """,
+                    (now, self.api_token_fp, fid),
+                ).fetchone()
+                if not row:
+                    conn.rollback()
+                    raise KeyError(f"Unknown OAuth grant: {fid}")
+                final_nodes = (
+                    validated_nodes
+                    if validated_nodes is not None
+                    else list(
+                        mesh_security.parse_allowed_nodes_value(
+                            row["allowed_nodes"] if row["allowed_nodes"] is not None else '["local"]',
+                            default_local=True,
+                        )
+                    )
+                )
+                final_gw = bool(global_write) if global_write is not None else bool(int(row["global_write"] or 0))
+                conn.execute(
+                    "UPDATE oauth_grants SET allowed_nodes = ?, global_write = ? WHERE family_id = ?",
+                    (json.dumps(final_nodes, ensure_ascii=False), 1 if final_gw else 0, fid),
+                )
+                conn.commit()
+                cname = str(row["client_name"] or "")
+                alias = str(row["alias"] or "").strip() or _auto_grant_alias(cname, fid)
+                return {
+                    "family_id": fid,
+                    "client_id": str(row["client_id"]),
+                    "alias": alias,
+                    "client_name": cname,
+                    "redirect_host": str(row["redirect_host"] or ""),
+                    "created_at": float(row["created_at"]),
+                    "last_seen_at": float(row["last_seen_at"]),
+                    "active_tokens": int(row["active_tokens"]),
+                    "allowed_nodes": final_nodes,
+                    "global_write": final_gw,
                 }
             except Exception:
                 conn.rollback()

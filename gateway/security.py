@@ -26,6 +26,45 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from . import config as cfg
+from . import mesh_security
+from .mesh_security import (
+    DEFAULT_TRUSTED_MESH_CIDRS,
+    DIRECTION_HUB_TO_NODE,
+    DIRECTION_NODE_TO_HUB,
+    GENERIC_NOT_FOUND_PAYLOAD,
+    GENERIC_NOT_FOUND_STATUS,
+    HDR_NODE_ID,
+    HDR_NONCE,
+    HDR_SIGNATURE,
+    HDR_TIMESTAMP,
+    HMAC_MAX_SKEW_SEC,
+    NODE_ID_RE,
+    PROTECTED_MESH_PORTS,
+    RESERVED_NODE_IDS,
+    AuthPrincipal,
+    NodeNotFoundOrDeniedError,
+    NodeValidationError,
+    NonceReplayCache,
+    authorize_node,
+    compute_ping_proof,
+    derive_node_subkeys,
+    generate_ping_nonce,
+    hkdf_sha256,
+    is_valid_remote_node_id,
+    pack_node_handle,
+    parse_allowed_nodes_value,
+    parse_trusted_mesh_cidrs,
+    resolve_target_node_and_handle,
+    sign_mesh_request,
+    unpack_node_handle,
+    validate_allowed_nodes_strict,
+    validate_edge_hub_url,
+    validate_mesh_endpoint,
+    validate_remote_node_id,
+    validate_target_node_id,
+    verify_mesh_request,
+    verify_ping_proof,
+)
 from .oauth_server import RESERVED_ALIASES
 from .context import (
     AUTH_GLOBAL_RECOVERY_MAX_PER_SEC,
@@ -58,6 +97,16 @@ class CallerIdentity:
     client_id: str = ""
     family_id: str = ""
     trust: str = "agent"  # "human" | "agent"
+    allowed_nodes: tuple[str, ...] = ("local",)
+    global_write: bool = False
+
+    def to_principal(self) -> AuthPrincipal:
+        return AuthPrincipal(
+            auth_type=self.auth_kind,
+            subject=self.principal_id,
+            allowed_nodes=self.allowed_nodes,
+            global_write=self.global_write,
+        )
 
 
 LOCAL_HUMAN_IDENTITY = CallerIdentity(
@@ -65,7 +114,10 @@ LOCAL_HUMAN_IDENTITY = CallerIdentity(
     principal_id="local:human",
     author="human",
     trust="human",
+    allowed_nodes=("*",),
+    global_write=True,
 )
+LOCAL_HUMAN_PRINCIPAL = LOCAL_HUMAN_IDENTITY.to_principal()
 
 _SAFE_CLIENT_HDR_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 
@@ -486,7 +538,13 @@ def _is_loopback_ip(ip: str) -> bool:
         return False
 
 
-def _build_static_bearer_identity(request: Request, ip: str) -> CallerIdentity:
+def _build_static_bearer_identity(
+    request: Request,
+    ip: str,
+    *,
+    allowed_nodes: tuple[str, ...] = ("local",),
+    global_write: bool = False,
+) -> CallerIdentity:
     author = ""
     hdr_raw = (request.headers.get("x-gembridge-client") or "").strip()
     if hdr_raw and _SAFE_CLIENT_HDR_RE.match(hdr_raw) and hdr_raw.lower() not in RESERVED_ALIASES:
@@ -506,6 +564,8 @@ def _build_static_bearer_identity(request: Request, ip: str) -> CallerIdentity:
         principal_id=f"bearer:{author}",
         author=author,
         trust="agent",
+        allowed_nodes=tuple(allowed_nodes) if allowed_nodes is not None else ("local",),
+        global_write=bool(global_write),
     )
 
 
@@ -519,6 +579,11 @@ def _identity_from_oauth_info(info: dict[str, Any]) -> CallerIdentity:
     if author.lower() in RESERVED_ALIASES:
         suffix = family_id[4:8] if family_id.startswith("fam_") and len(family_id) >= 8 else (client_id[-4:] or "0000")
         author = f"oauth-{suffix}"
+    raw_anodes = info.get("allowed_nodes")
+    if raw_anodes is None:
+        anodes: tuple[str, ...] = ("local",)
+    else:
+        anodes = parse_allowed_nodes_value(raw_anodes, default_local=True)
     return CallerIdentity(
         auth_kind="oauth",
         principal_id=principal_id,
@@ -526,6 +591,8 @@ def _identity_from_oauth_info(info: dict[str, Any]) -> CallerIdentity:
         client_id=client_id,
         family_id=family_id,
         trust="agent",
+        allowed_nodes=anodes,
+        global_write=bool(info.get("global_write", False)),
     )
 
 
@@ -534,7 +601,15 @@ def _authenticate_bearer(ctx: GatewayContext, request: Request, tok: str, ip: st
         return None
     cur_tok = ctx.runtime.get_api_token()
     if cur_tok and hmac.compare_digest(tok, cur_tok):
-        return _build_static_bearer_identity(request, ip)
+        inproc_ident = request.scope.get("_gembridge_inproc_remote_identity")
+        if isinstance(inproc_ident, CallerIdentity):
+            return inproc_ident
+        return _build_static_bearer_identity(
+            request,
+            ip,
+            allowed_nodes=ctx.static_token_allowed_nodes,
+            global_write=ctx.static_token_global_write,
+        )
     resolve_fn = getattr(ctx.oauth_store, "resolve_access_token", None)
     if callable(resolve_fn):
         info = resolve_fn(tok)
@@ -547,6 +622,8 @@ def _authenticate_bearer(ctx: GatewayContext, request: Request, tok: str, ip: st
             principal_id="oauth:unknown",
             author="oauth-client",
             trust="agent",
+            allowed_nodes=("local",),
+            global_write=False,
         )
     return None
 
@@ -556,7 +633,15 @@ async def _authenticate_bearer_async(ctx: GatewayContext, request: Request, tok:
         return None
     cur_tok = ctx.runtime.get_api_token()
     if cur_tok and hmac.compare_digest(tok, cur_tok):
-        return _build_static_bearer_identity(request, ip)
+        inproc_ident = request.scope.get("_gembridge_inproc_remote_identity")
+        if isinstance(inproc_ident, CallerIdentity):
+            return inproc_ident
+        return _build_static_bearer_identity(
+            request,
+            ip,
+            allowed_nodes=ctx.static_token_allowed_nodes,
+            global_write=ctx.static_token_global_write,
+        )
     resolve_fn = getattr(ctx.oauth_store, "resolve_access_token", None)
     if callable(resolve_fn):
         info = await asyncio.to_thread(resolve_fn, tok)
@@ -569,6 +654,8 @@ async def _authenticate_bearer_async(ctx: GatewayContext, request: Request, tok:
             principal_id="oauth:unknown",
             author="oauth-client",
             trust="agent",
+            allowed_nodes=("local",),
+            global_write=False,
         )
     return None
 
@@ -576,6 +663,7 @@ async def _authenticate_bearer_async(ctx: GatewayContext, request: Request, tok:
 def _attach_caller_identity(request: Request, identity: CallerIdentity) -> None:
     if hasattr(request, "state"):
         request.state.caller_identity = identity
+        request.state.auth_principal = identity.to_principal()
 
 
 def get_caller_identity(request: Request) -> CallerIdentity:
@@ -589,7 +677,32 @@ def get_caller_identity(request: Request) -> CallerIdentity:
         principal_id="bearer:unknown",
         author="unknown",
         trust="agent",
+        allowed_nodes=(),
+        global_write=False,
     )
+
+
+def get_auth_principal(request: Request) -> AuthPrincipal | None:
+    """Return server-verified AuthPrincipal attached to request.state, or None (fail-closed)."""
+    state = getattr(request, "state", None)
+    if state is None:
+        return None
+    principal = getattr(state, "auth_principal", None)
+    if isinstance(principal, AuthPrincipal):
+        return principal
+    ident = getattr(state, "caller_identity", None)
+    if isinstance(ident, CallerIdentity):
+        return ident.to_principal()
+    return None
+
+
+def authorize_node_response(principal: AuthPrincipal | None, target_node: str) -> JSONResponse | None:
+    """Fail-closed node ACL check returning a byte-identical 404 JSONResponse on denial."""
+    try:
+        authorize_node(principal, target_node)
+        return None
+    except NodeNotFoundOrDeniedError:
+        return JSONResponse(dict(GENERIC_NOT_FOUND_PAYLOAD), status_code=GENERIC_NOT_FOUND_STATUS)
 
 
 async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool, JSONResponse | None]:
