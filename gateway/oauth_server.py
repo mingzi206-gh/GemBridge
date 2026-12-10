@@ -246,15 +246,22 @@ class OAuthStore:
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000;")
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+        except Exception:
+            conn.close()
+            raise
         return conn
 
     def _init_db(self) -> None:
         conn = self._connect()
         try:
             conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA wal_autocheckpoint=1000;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS oauth_clients (

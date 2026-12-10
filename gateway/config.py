@@ -19,6 +19,7 @@ import secrets
 import shutil
 import subprocess
 import threading
+import time
 from typing import Any
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -989,8 +990,109 @@ def find_executable_safe(
     return None
 
 
+_RG_DISCOVERY_LOCK = threading.Lock()
+_RG_DISCOVERY_CACHE: dict[tuple[str, str, str, str], tuple[float, str | None]] = {}
+_RG_NEGATIVE_CACHE_TTL_S = 30.0
+
+
+def clear_rg_discovery_cache() -> None:
+    """Clear cached ripgrep binary resolution (used by tests or PATH updates)."""
+    with _RG_DISCOVERY_LOCK:
+        _RG_DISCOVERY_CACHE.clear()
+
+
+def _iter_common_rg_fallbacks():
+    """Lazily yield common local ripgrep (`rg` / `rg.exe`) paths (O(1) fixed paths first, shallow globs only on miss)."""
+    home = Path.home()
+    if os.name != "nt":
+        for cand in (
+            home / ".local/bin/rg",
+            home / ".cargo/bin/rg",
+            Path("/opt/homebrew/bin/rg"),
+            Path("/usr/local/bin/rg"),
+            Path("/usr/bin/rg"),
+        ):
+            yield cand
+        return
+
+    la = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData/Local"))
+    ra = Path(os.environ.get("APPDATA") or (home / "AppData/Roaming"))
+    pf = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+    pd = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
+    vsc_sub = Path("resources/app/node_modules/@vscode/ripgrep/bin/rg.exe")
+
+    for fixed in (
+        home / ".local/bin/rg.exe",
+        home / ".cargo/bin/rg.exe",
+        home / "scoop/shims/rg.exe",
+        home / "scoop/apps/ripgrep/current/rg.exe",
+        la / "Microsoft/WinGet/Links/rg.exe",
+        pd / "chocolatey/bin/rg.exe",
+        pf / "ripgrep/rg.exe",
+        pf / "Git/usr/bin/rg.exe",
+        pf / "Git/mingw64/bin/rg.exe",
+        la / "Programs/Git/usr/bin/rg.exe",
+        la / "Programs/Git/mingw64/bin/rg.exe",
+        ra / "npm/node_modules/@anthropic-ai/claude-code/vendor/ripgrep/x64-win32/rg.exe",
+        ra / "npm/node_modules/@anthropic-ai/claude-code/vendor/ripgrep/arm64-win32/rg.exe",
+        la / "Programs/Microsoft VS Code" / vsc_sub,
+        la / "Programs/Microsoft VS Code Insiders" / vsc_sub,
+        pf / "Microsoft VS Code" / vsc_sub,
+        la / "Programs/Cursor" / vsc_sub,
+        pf / "Cursor" / vsc_sub,
+        la / "Programs/Windsurf" / vsc_sub,
+        la / "Programs/orca/resources/ripgrep/win32-x64/rg.exe",
+        la / "Programs/orca/resources/ripgrep/win32-arm64/rg.exe",
+    ):
+        yield fixed
+
+    for base_dir, pat in (
+        (la / "Microsoft/WinGet/Packages", "BurntSushi.ripgrep*/*/rg.exe"),
+        (la / "Microsoft/WinGet/Packages", "BurntSushi.ripgrep*/rg.exe"),
+        (la / "Programs", "*/resources/ripgrep/*/rg.exe"),
+        (la / "Programs", "*/resources/app/node_modules/@vscode/ripgrep/bin/rg.exe"),
+        (la / "AnthropicClaude", "app-*/resources/ripgrep/*/rg.exe"),
+        (la / "AnthropicClaude", "app-*/resources/rg.exe"),
+        (pf / "WindowsApps", "OpenAI.Codex_*/app/resources/rg.exe"),
+    ):
+        try:
+            if base_dir.is_dir():
+                for match in sorted(base_dir.glob(pat), reverse=True)[:4]:
+                    yield match
+        except OSError:
+            continue
+
+
 def find_real_rg(shim_dir: Path | None = None) -> str | None:
     """Locate the real ripgrep binary while strictly skipping our own shim_dir/binary."""
+    cache_key = (
+        str(shim_dir) if shim_dir is not None else "",
+        os.environ.get("LAGK_REAL_RG_PATH", ""),
+        os.environ.get("PATH", ""),
+        str(Path.home()),
+    )
+    now = time.monotonic()
+    with _RG_DISCOVERY_LOCK:
+        hit = _RG_DISCOVERY_CACHE.get(cache_key)
+        if hit is not None:
+            ts, cached_p = hit
+            if cached_p is not None:
+                try:
+                    if Path(cached_p).is_file():
+                        return cached_p
+                except OSError:
+                    pass
+            elif (now - ts) < _RG_NEGATIVE_CACHE_TTL_S:
+                return None
+    resolved = _find_real_rg_uncached(shim_dir)
+    with _RG_DISCOVERY_LOCK:
+        if len(_RG_DISCOVERY_CACHE) >= 32:
+            _RG_DISCOVERY_CACHE.clear()
+        _RG_DISCOVERY_CACHE[cache_key] = (now, resolved)
+    return resolved
+
+
+def _find_real_rg_uncached(shim_dir: Path | None = None) -> str | None:
     names = ("rg.exe", "rg") if os.name == "nt" else ("rg",)
     exclude_dirs: tuple[Path, ...] = ()
     shim_files: list[Path] = []
@@ -1028,18 +1130,6 @@ def find_real_rg(shim_dir: Path | None = None) -> str | None:
     if found_in_path:
         return found_in_path
 
-    for fallback in (
-        Path.home() / ".local" / "bin" / ("rg.exe" if os.name == "nt" else "rg"),
-        Path("/opt/homebrew/bin/rg"),
-        Path("/usr/local/bin/rg"),
-        Path("/usr/bin/rg"),
-    ):
-        try:
-            if fallback.is_file() and not _is_shim(fallback):
-                return str(fallback.resolve())
-        except OSError:
-            continue
-
     cleaned_dirs: list[str] = []
     for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
         entry = _clean_path_entry(raw_entry)
@@ -1055,8 +1145,18 @@ def find_real_rg(shim_dir: Path | None = None) -> str | None:
         which_rg = shutil.which("rg", path=os.pathsep.join(cleaned_dirs))
         if which_rg:
             wp = Path(which_rg)
-            if wp.is_file() and not _is_shim(wp):
-                return str(wp.resolve())
+            try:
+                if wp.is_file() and not _is_shim(wp):
+                    return str(wp.resolve())
+            except OSError:
+                pass
+
+    for fallback in _iter_common_rg_fallbacks():
+        try:
+            if fallback.is_file() and not _is_shim(fallback):
+                return str(fallback.resolve())
+        except OSError:
+            continue
     return None
 
 

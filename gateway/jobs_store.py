@@ -23,11 +23,29 @@ from .exec_policy import _format_proc_output, _kill_proc_tree, _safe_subprocess_
 from .security import audit_event
 
 
+_SQLITE_LOCK_RETRIES = 3
+
+
+def _connect_jobs_db(ctx: GatewayContext) -> sqlite3.Connection:
+    """Open a WAL-tuned SQLite connection to `task_jobs.db` with 5000ms busy_timeout."""
+    ctx.jobs_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(ctx.jobs_db), timeout=10.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
 def _init_jobs_db(ctx: GatewayContext) -> None:
-    conn = sqlite3.connect(str(ctx.jobs_db), timeout=5.0)
+    conn = _connect_jobs_db(ctx)
     try:
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA wal_autocheckpoint=1000;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS jobs (
@@ -118,27 +136,31 @@ def _db_exec(
     fetchone: bool = False,
     fetchall: bool = False,
 ):
-    conn = sqlite3.connect(str(ctx.jobs_db), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA busy_timeout=5000;")
-        cur = conn.execute(sql, params)
-        if fetchone:
-            row = cur.fetchone()
-            return dict(row) if row else None
-        if fetchall:
-            return [dict(r) for r in cur.fetchall()]
-        conn.commit()
-        return None
-    finally:
-        conn.close()
+    for attempt in range(_SQLITE_LOCK_RETRIES):
+        conn = _connect_jobs_db(ctx)
+        try:
+            cur = conn.execute(sql, params)
+            if fetchone:
+                row = cur.fetchone()
+                return dict(row) if row else None
+            if fetchall:
+                return [dict(r) for r in cur.fetchall()]
+            conn.commit()
+            return None
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if attempt + 1 < _SQLITE_LOCK_RETRIES and ("locked" in msg or "busy" in msg):
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            raise
+        finally:
+            conn.close()
 
 
 def _prune_old_jobs(ctx: GatewayContext) -> None:
     cutoff = time.time() - ctx.job_retention_days * 86400
-    conn = sqlite3.connect(str(ctx.jobs_db), timeout=5.0)
+    conn = _connect_jobs_db(ctx)
     try:
-        conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute(
             "DELETE FROM jobs WHERE status NOT IN ('queued','running') AND finished_at IS NOT NULL AND finished_at < ?",
             (cutoff,),

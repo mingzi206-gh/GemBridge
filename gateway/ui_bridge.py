@@ -614,8 +614,28 @@ def _detect_external_memory_servers(ctx: GatewayContext) -> list[str]:
     return []
 
 
+_MCP_RUNTIME_STATE_LOCK = threading.Lock()
+_MCP_RUNTIME_STATE_CACHE: dict[int, tuple[tuple[Any, ...], float, dict[str, Any]]] = {}
+_MCP_RUNTIME_STATE_TTL_S = 2.0
+
+
 def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
     snap = ctx.runtime.snapshot()
+    writes_paused = ctx.is_writes_paused()
+    hub_gen_fn = getattr(ctx.mcp_hub, "get_tools_generation", None)
+    hub_gen = int(hub_gen_fn()) if callable(hub_gen_fn) else 0
+    state_key = (
+        str(snap["workspace_root"]), str(snap["public_url"]), bool(snap["read_only"]), bool(snap["allow_shell"]),
+        bool(snap.get("allow_desktop_handoff", False)), bool(snap.get("allow_clipboard_read", False)),
+        bool(snap.get("builtin_memory_enabled", True)), bool(snap["setup_required"]),
+        tuple((m["alias"], m["mode"]) for m in snap["extra_mounts"]), writes_paused, hub_gen,
+    )
+    now = time.monotonic()
+    ctx_id = id(ctx)
+    with _MCP_RUNTIME_STATE_LOCK:
+        hit = _MCP_RUNTIME_STATE_CACHE.get(ctx_id)
+        if hit is not None and hit[0] == state_key and (now - hit[1]) < _MCP_RUNTIME_STATE_TTL_S:
+            return hit[2]
     eff_ro = bool(snap["read_only"])
     eff_shell = bool(snap["allow_shell"]) and not eff_ro
     eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
@@ -631,7 +651,7 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
     mount_aliases = [{"alias": m["alias"], "mode": m["mode"]} for m in snap["extra_mounts"]]
     hub_summary = _spec_collect_hub(ctx)
     desktop_clis = _detect_desktop_clis_cached() if eff_shell else []
-    return {
+    res_state = {
         "workspace_root": snap["workspace_root"],
         "public_url": snap["public_url"],
         "allow_shell": eff_shell,
@@ -651,6 +671,11 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
         "allowed_tools": allowed,
         "setup_required": bool(snap["setup_required"]),
     }
+    with _MCP_RUNTIME_STATE_LOCK:
+        if len(_MCP_RUNTIME_STATE_CACHE) >= 16:
+            _MCP_RUNTIME_STATE_CACHE.clear()
+        _MCP_RUNTIME_STATE_CACHE[ctx_id] = (state_key, now, res_state)
+    return res_state
 
 
 def _compute_live_mcp_url(ctx: GatewayContext) -> str:

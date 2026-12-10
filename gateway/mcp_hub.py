@@ -392,6 +392,8 @@ class McpHub:
         self._servers: dict[str, dict[str, Any]] = {}
         self._exposed_index: dict[str, tuple[str, str]] = {}
         self._reverse_exposed_index: dict[tuple[str, str], str] = {}
+        self._tools_generation: int = 0
+        self._prewarm_inflight: bool = False
         self._runtimes: dict[str, _ServerRuntime] = {}
         self._hub_jobs: dict[str, _HubJob] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -432,11 +434,33 @@ class McpHub:
         except Exception:
             return None
 
+    def get_tools_generation(self) -> int:
+        """Return monotonic counter incremented whenever exposed bridged tools or config change."""
+        return self._tools_generation
+
+    def schedule_background_prewarm(self) -> bool:
+        """Trigger non-blocking background prewarm on the bound event loop if cold enabled servers exist."""
+        with self._config_lock:
+            if self._closed or self._prewarm_inflight:
+                return False
+            if not any(e.get("enabled", False) and not e.get("cached_tools") for e in self._servers.values()):
+                return False
+        loop = self._capture_loop()
+        if loop is None or loop.is_closed() or not loop.is_running():
+            return False
+        try:
+            loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self.prewarm_unprobed_servers()))
+            return True
+        except RuntimeError:
+            return False
+
     def set_on_tools_changed(self, callback: Callable[[], Any] | None) -> None:
         """Register or clear the callback fired whenever bridged tool metadata changes."""
         self._on_tools_changed = callback
 
     def _emit_tools_changed(self) -> None:
+        with self._config_lock:
+            self._tools_generation += 1
         cb = self._on_tools_changed
         if cb is None:
             return
@@ -504,6 +528,7 @@ class McpHub:
                 reverse[(name, raw_tname)] = exposed
         self._exposed_index = index
         self._reverse_exposed_index = reverse
+        self._tools_generation += 1
 
     def _get_runtime(self, name: str) -> _ServerRuntime:
         rt = self._runtimes.get(name)
@@ -1376,9 +1401,12 @@ class McpHub:
             snapshot = [(n, dict(cfg)) for n, cfg in self._servers.items()]
             rev_index = dict(self._reverse_exposed_index)
 
+        has_cold_enabled = False
         for server_name, cfg in snapshot:
             if not cfg.get("enabled", False):
                 continue
+            if not cfg.get("cached_tools"):
+                has_cold_enabled = True
             if cfg.get("mode") == "catalog":
                 has_catalog = True
                 continue
@@ -1426,6 +1454,8 @@ class McpHub:
                     item["annotations"] = ann
                 tools.append(item)
 
+        if has_cold_enabled:
+            self.schedule_background_prewarm()
         if has_catalog:
             tools.append(
                 {
@@ -2539,6 +2569,22 @@ class McpHub:
                 "error": err_text,
                 "stderr_tail": rt.get_stderr_tail() if rt else "",
             }
+
+    async def prewarm_unprobed_servers(self, *, timeout_sec: float = 12.0) -> dict[str, Any]:
+        """Asynchronously pre-discover tool schemas for any enabled server missing `cached_tools`."""
+        self._capture_loop()
+        with self._config_lock:
+            if self._closed or self._prewarm_inflight:
+                return {"ok": True, "prewarmed": 0, "inflight": self._prewarm_inflight}
+            cold_names = [n for n, e in self._servers.items() if e.get("enabled", False) and not e.get("cached_tools")]
+            if not cold_names:
+                return {"ok": True, "prewarmed": 0, "skipped_cached": True}
+            self._prewarm_inflight = True
+        try:
+            return await self.probe_servers(cold_names, concurrency=2, timeout_sec=timeout_sec)
+        finally:
+            with self._config_lock:
+                self._prewarm_inflight = False
 
     async def probe_servers(
         self,

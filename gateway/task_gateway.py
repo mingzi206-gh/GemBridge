@@ -204,10 +204,18 @@ def create_app(
         bind_loop = getattr(ctx.mcp_hub, "bind_loop", None)
         if callable(bind_loop):
             bind_loop(asyncio.get_running_loop())
+        prewarm_fn = getattr(ctx.mcp_hub, "prewarm_unprobed_servers", None)
+        prewarm_task = asyncio.create_task(prewarm_fn()) if callable(prewarm_fn) else None
         try:
             yield
         finally:
             ctx.shutdown_event.set()
+            if prewarm_task is not None and not prewarm_task.done():
+                prewarm_task.cancel()
+                try:
+                    await prewarm_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             ctx.notify_hub.close_all()
             await asyncio.to_thread(ctx.procs.close_all)
             await ctx.mcp_hub.close_all()

@@ -339,11 +339,37 @@ def audit_event(
     ctx.audit_logger.info(json.dumps(rec, ensure_ascii=False))
 
 
+def _read_tail_utf8_lines(path: Path, limit: int, *, chunk_bytes: int = 65536, max_scan_bytes: int = 1048576) -> list[str]:
+    """Read last `limit` non-empty lines via EOF reverse chunking without loading multi-MB audit logs."""
+    if limit <= 0 or not path.is_file():
+        return []
+    chunks: list[bytes] = []
+    scanned = 0
+    nl_count = 0
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        pos = fh.tell()
+        while pos > 0 and scanned < max_scan_bytes and nl_count <= limit + 1:
+            step = min(chunk_bytes, pos, max_scan_bytes - scanned)
+            pos -= step
+            fh.seek(pos, os.SEEK_SET)
+            data = fh.read(step)
+            chunks.append(data)
+            scanned += len(data)
+            nl_count += data.count(b"\n")
+    if not chunks:
+        return []
+    all_lines = b"".join(reversed(chunks)).decode("utf-8", errors="replace").splitlines()
+    if pos > 0 and all_lines:
+        all_lines = all_lines[1:]
+    return [ln for ln in all_lines if ln.strip()][-limit:]
+
+
 def _read_recent_audit_events(ctx: GatewayContext, limit: int = 40) -> list[dict[str, Any]]:
     if not ctx.audit_log.is_file():
         return []
     try:
-        lines = ctx.audit_log.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
+        lines = _read_tail_utf8_lines(ctx.audit_log, max(1, int(limit)))
     except OSError:
         return []
     out: list[dict[str, Any]] = []
