@@ -108,6 +108,8 @@ from .security import (
     _read_json_body,
     _sanitize_args_for_audit,
     audit_event,
+    authorize_node_response,
+    get_auth_principal,
     get_caller_identity,
     resolve_workspace_path,
     resolve_workspace_path_with_root,
@@ -289,7 +291,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         include_raw = (request.query_params.get("include") or "").strip()
         if include_raw:
             requested = [s.strip().lower() for s in include_raw.split(",") if s.strip()]
-            valid_sections = ("tree", "git", "runtime", "ports", "hub", "memory")
+            valid_sections = ("tree", "git", "runtime", "ports", "hub", "memory", "nodes")
             wanted = [s for s in dict.fromkeys(requested) if s in valid_sections]
             ws = snap["workspace_root"]
             project_raw = (request.query_params.get("project") or "").strip()
@@ -317,14 +319,60 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                     elif sec_name == "hub":
                         data = await asyncio.wait_for(asyncio.to_thread(_spec_collect_hub, ctx), timeout=2.5)
                     elif sec_name == "memory":
+                        principal = get_auth_principal(request)
+
                         def _collect_memory_sec() -> dict[str, Any]:
-                            collab_sum = ctx.collab.get_spec_summary(project=eff_project, max_tokens=150)
+                            collab_sum = ctx.collab.get_spec_summary(
+                                project=eff_project, max_tokens=150, principal=principal
+                            )
                             if ctx.runtime.is_builtin_memory_enabled():
-                                digest = ctx.memory.get_spec_digest(project=eff_project, max_tokens=400)
+                                digest = ctx.memory.get_spec_digest(
+                                    project=eff_project, max_tokens=400, principal=principal
+                                )
                                 return {**digest, "collab": collab_sum}
                             return {"ok": True, "enabled": False, "collab": collab_sum}
 
                         data = await asyncio.wait_for(asyncio.to_thread(_collect_memory_sec), timeout=2.5)
+                    elif sec_name == "nodes":
+                        principal = get_auth_principal(request)
+                        visible_nodes: list[dict[str, Any]] = []
+                        if principal is not None and principal.can_access("local"):
+                            visible_nodes.append(
+                                {
+                                    "node_id": "local",
+                                    "alias": "local",
+                                    "role": "hub",
+                                    "os": sys.platform,
+                                    "shell_dialect": _get_shell_dialect(ctx),
+                                    "path_sep": os.sep,
+                                    "profile": snap["security_profile"],
+                                    "writes_paused": ctx.is_writes_paused(),
+                                    "status": "online",
+                                    "active_transport": "local",
+                                }
+                            )
+                        reg = getattr(ctx, "node_registry", None)
+                        if principal is not None and reg is not None:
+                            for nrec in reg.list_nodes(include_revoked=False):
+                                nid = str(nrec.get("node_id") or "")
+                                if principal.can_access(nid):
+                                    visible_nodes.append(
+                                        {
+                                            "node_id": nid,
+                                            "alias": nrec.get("alias", nid),
+                                            "role": "edge",
+                                            "os": nrec.get("os", ""),
+                                            "shell_dialect": nrec.get("shell_dialect", ""),
+                                            "path_sep": nrec.get("path_sep", "/"),
+                                            "profile": nrec.get("profile", "power"),
+                                            "writes_paused": bool(nrec.get("writes_paused", False)),
+                                            "status": nrec.get("status", "offline"),
+                                            "active_transport": nrec.get("active_transport", "reverse_sse"),
+                                            "probe_rtt_ms": nrec.get("probe_rtt_ms"),
+                                            "capabilities": nrec.get("capabilities", {}),
+                                        }
+                                    )
+                        data = {"ok": True, "nodes": visible_nodes, "count": len(visible_nodes)}
                     else:
                         return sec_name, {"ok": False, "error": f"Unknown section: {sec_name}"}
                     return sec_name, data
@@ -356,6 +404,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
 
         if "memory" not in spec_payload:
             try:
+                principal_ah = get_auth_principal(request)
                 ws = snap["workspace_root"]
                 project_raw_ah = (request.query_params.get("project") or "").strip()
                 if project_raw_ah:
@@ -366,13 +415,17 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                     eff_proj_ah = ""
 
                 def _collect_auto_handoff() -> dict[str, Any] | None:
-                    beacon = ctx.collab.get_hot_handoff_beacon(max_age_hours=24.0)
+                    beacon = ctx.collab.get_hot_handoff_beacon(max_age_hours=24.0, principal=principal_ah)
                     if not beacon:
                         return None
-                    collab_s = ctx.collab.get_spec_summary(project=eff_proj_ah, max_tokens=150)
+                    collab_s = ctx.collab.get_spec_summary(
+                        project=eff_proj_ah, max_tokens=150, principal=principal_ah
+                    )
                     pinned_s: list[dict[str, Any]] = []
                     if ctx.runtime.is_builtin_memory_enabled():
-                        mem_d = ctx.memory.get_spec_digest(project=eff_proj_ah, max_tokens=180)
+                        mem_d = ctx.memory.get_spec_digest(
+                            project=eff_proj_ah, max_tokens=180, principal=principal_ah
+                        )
                         pinned_s = list(mem_d.get("pinned_rules") or [])[:4]
                     return {
                         "beacon": beacon,
@@ -2904,15 +2957,21 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         if bm_err is not None:
             return bm_err
         qp = request.query_params
+        principal = get_auth_principal(request)
         try:
             if _parse_bool_flag(qp.get("stats"), False):
-                st = await asyncio.to_thread(ctx.memory.stats)
+                st = await asyncio.to_thread(ctx.memory.stats, principal=principal)
                 return JSONResponse({"ok": True, **st})
             q = (qp.get("q") or "").strip()
             scope = (qp.get("scope") or "").strip()
             kind = (qp.get("kind") or "").strip()
             tag = (qp.get("tag") or "").strip()
             author = (qp.get("author") or "").strip()
+            node_filter = (qp.get("node_id") or qp.get("node") or "").strip()
+            if node_filter:
+                deny = authorize_node_response(principal, node_filter)
+                if deny is not None:
+                    return deny
             pinned_only = _parse_bool_flag(qp.get("pinned"), False)
             since_seq = int(qp.get("since_seq") or 0)
             status = (qp.get("status") or "active").strip() or "active"
@@ -2930,6 +2989,8 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 status=status,
                 limit=limit,
                 include_content=include_content,
+                node_id=node_filter,
+                principal=principal,
             )
             return JSONResponse({"ok": True, **res})
         except PermissionError as e:
@@ -2959,7 +3020,10 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             if not ids:
                 return _error_json(ctx, 400, "'ids' must be a non-empty list of memory IDs")
             max_total_chars = int(body.get("max_total_chars", 16000) or 16000)
-            res = await asyncio.to_thread(ctx.memory.get_memories, ids, max_total_chars=max_total_chars)
+            principal = get_auth_principal(request)
+            res = await asyncio.to_thread(
+                ctx.memory.get_memories, ids, max_total_chars=max_total_chars, principal=principal
+            )
             return JSONResponse({"ok": True, **res})
         except BodyTooLargeError as e:
             return _error_json(ctx, 413, str(e))
@@ -3002,6 +3066,12 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             ttl_raw = body.get("ttl_hours")
             ttl_hours = float(ttl_raw) if ttl_raw is not None else None
             pinned_arg = bool(body["pinned"]) if "pinned" in body and body["pinned"] is not None else None
+            principal = get_auth_principal(request)
+            target_node_id = str(body.get("node_id") or body.get("node") or "local").strip() or "local"
+            visibility = str(body.get("visibility") or "node").strip().lower()
+            deny = authorize_node_response(principal, target_node_id)
+            if deny is not None:
+                return deny
             res = await asyncio.to_thread(
                 ctx.memory.save_memory,
                 title=title,
@@ -3017,6 +3087,12 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 mem_id=mem_id,
                 supersede_id=supersede_id,
                 ttl_hours=ttl_hours,
+                node_id=target_node_id,
+                visibility=visibility,
+                author_subject=principal.subject if principal else caller.principal_id,
+                author_scope=scope,
+                global_write=bool(principal.global_write) if principal else False,
+                principal=principal,
             )
             audit_event(
                 ctx,
@@ -3051,6 +3127,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         if w_err is not None:
             return w_err
         caller = get_caller_identity(request)
+        principal = get_auth_principal(request)
         try:
             hard = _parse_bool_flag(request.query_params.get("hard"), False)
             res = await asyncio.to_thread(
@@ -3058,6 +3135,8 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 mem_id,
                 hard=hard,
                 trust_tier=caller.trust,
+                principal=principal,
+                global_write=bool(principal.global_write) if principal else False,
             )
             if not res.get("ok") and res.get("reason") == "not_found":
                 return JSONResponse(
@@ -3090,6 +3169,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         if bm_err is not None:
             return bm_err
         qp = request.query_params
+        principal = get_auth_principal(request)
         try:
             scope = (qp.get("scope") or "").strip()
             include_archived = _parse_bool_flag(qp.get("include_archived"), False)
@@ -3097,6 +3177,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 ctx.memory.export_markdown,
                 scope=scope,
                 include_archived=include_archived,
+                principal=principal,
             )
             return JSONResponse({"ok": True, "scope": scope, "markdown": md})
         except PermissionError as e:
@@ -3110,15 +3191,23 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             assert err is not None
             return err
         qp = request.query_params
+        principal = get_auth_principal(request)
         try:
             scope = (qp.get("scope") or "").strip()
             thread_id = (qp.get("thread_id") or "").strip()
             kind = (qp.get("kind") or "").strip()
+            node_filter = (qp.get("node_id") or qp.get("node") or "").strip()
+            if node_filter:
+                deny = authorize_node_response(principal, node_filter)
+                if deny is not None:
+                    return deny
             since_seq = int(qp.get("since_seq") or 0)
             limit = int(qp.get("limit") or 30)
             threads_only = _parse_bool_flag(qp.get("threads_only"), False)
             if threads_only:
-                res = await asyncio.to_thread(ctx.collab.list_threads, scope=scope, limit=limit)
+                res = await asyncio.to_thread(
+                    ctx.collab.list_threads, scope=scope, limit=limit, principal=principal
+                )
                 return JSONResponse({"ok": True, **res})
             res = await asyncio.to_thread(
                 ctx.collab.read_posts,
@@ -3127,6 +3216,8 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 kind=kind,
                 since_seq=since_seq,
                 limit=limit,
+                node_id=node_filter,
+                principal=principal,
             )
             return JSONResponse({"ok": True, **res})
         except PermissionError as e:
@@ -3162,6 +3253,12 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             branch = str(body.get("branch") or "")
             ttl_raw = body.get("ttl_hours")
             ttl_hours = float(ttl_raw) if ttl_raw is not None else None
+            principal = get_auth_principal(request)
+            target_node_id = str(body.get("node_id") or body.get("node") or "local").strip() or "local"
+            visibility = str(body.get("visibility") or "node").strip().lower()
+            deny = authorize_node_response(principal, target_node_id)
+            if deny is not None:
+                return deny
             res = await asyncio.to_thread(
                 ctx.collab.post_message,
                 body=post_body,
@@ -3176,6 +3273,11 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 worktree_path=worktree_path,
                 branch=branch,
                 ttl_hours=ttl_hours,
+                node_id=target_node_id,
+                visibility=visibility,
+                author_subject=principal.subject if principal else caller.principal_id,
+                author_scope=scope,
+                global_write=bool(principal.global_write) if principal else False,
             )
             audit_event(
                 ctx,
@@ -3204,9 +3306,10 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         qp = request.query_params
         scope = (qp.get("scope") or "").strip()
         thread_id = (qp.get("thread_id") or "").strip()
+        principal = get_auth_principal(request)
         try:
             def _collect_resume() -> dict[str, Any]:
-                bundle = ctx.collab.get_resume_bundle(scope=scope, thread_id=thread_id)
+                bundle = ctx.collab.get_resume_bundle(scope=scope, thread_id=thread_id, principal=principal)
                 ws = ctx.runtime.get_workspace_root()
                 is_broad_ws = cfg.is_broad_root_dir(ws)
                 proj = ""
@@ -3216,7 +3319,9 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                     proj = scope
                 elif not is_broad_ws:
                     proj = ws.name
-                if proj and is_broad_ws:
+                if principal is not None and not principal.can_access("local"):
+                    recent_cps = []
+                elif proj and is_broad_ws:
                     proj_low = proj.strip().lower()
                     raw_cps = ctx.checkpoints.list_checkpoints(limit=30)
                     recent_cps: list[dict[str, Any]] = []
@@ -3237,7 +3342,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                     recent_cps = ctx.checkpoints.list_checkpoints(limit=5)
                 pinned_rules: list[dict[str, Any]] = []
                 if ctx.runtime.is_builtin_memory_enabled():
-                    mem_dig = ctx.memory.get_spec_digest(project=proj, max_tokens=250)
+                    mem_dig = ctx.memory.get_spec_digest(project=proj, max_tokens=250, principal=principal)
                     pinned_rules = list(mem_dig.get("pinned_rules") or [])
                 return {
                     "ok": True,
@@ -3261,8 +3366,16 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             assert err is not None
             return err
         try:
+            principal = get_auth_principal(request)
             include_expired = _parse_bool_flag(request.query_params.get("include_expired"), False)
-            res = await asyncio.to_thread(ctx.collab.list_leases, include_expired=include_expired)
+            node_filter = (request.query_params.get("node_id") or request.query_params.get("node") or "").strip()
+            if node_filter:
+                deny = authorize_node_response(principal, node_filter)
+                if deny is not None:
+                    return deny
+            res = await asyncio.to_thread(
+                ctx.collab.list_leases, include_expired=include_expired, node_id=node_filter, principal=principal
+            )
             return JSONResponse({"ok": True, **res})
         except ValueError as e:
             return _error_json(ctx, 400, str(e))
@@ -3289,6 +3402,16 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             worktree_path = str(body.get("worktree_path") or "")
             note = str(body.get("note") or "")
             takeover = _parse_bool_flag(body.get("takeover"), False)
+            principal = get_auth_principal(request)
+            target_node_id = str(body.get("node_id") or body.get("node") or "local").strip() or "local"
+            deny = authorize_node_response(principal, target_node_id)
+            if deny is not None:
+                return deny
+            lease_epoch = 0
+            if target_node_id != "local" and ctx.node_registry is not None:
+                ninfo = ctx.node_registry.get_node(target_node_id)
+                if ninfo is not None:
+                    lease_epoch = int(ninfo.get("lease_epoch") or 1)
             res = await asyncio.to_thread(
                 ctx.collab.claim_lease,
                 paths=paths,
@@ -3299,6 +3422,8 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 worktree_path=worktree_path,
                 note=note,
                 takeover=takeover,
+                node_id=target_node_id,
+                lease_epoch=lease_epoch,
             )
             audit_event(
                 ctx,
@@ -3359,38 +3484,52 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         except (ValueError, TypeError) as e:
             return _error_json(ctx, 400, str(e))
 
+    def _local_node_route(handler):
+        async def _wrapped(request: Request) -> Response:
+            ok, err = await _check_auth_async(ctx, request)
+            if not ok:
+                assert err is not None
+                return err
+            deny = authorize_node_response(get_auth_principal(request), "local")
+            if deny is not None:
+                return deny
+            return await handler(request)
+
+        _wrapped.__name__ = getattr(handler, "__name__", "_wrapped")
+        return _wrapped
+
     routes = [
         Route("/health", handle_health, methods=["GET"]),
         Route("/v1/spec", handle_spec, methods=["GET"]),
-        Route("/v1/files/list", handle_files_list, methods=["GET"]),
-        Route("/v1/files/glob", handle_files_glob, methods=["POST"]),
-        Route("/v1/files/search", handle_files_search, methods=["POST"]),
-        Route("/v1/files/search_batch", handle_files_search_batch, methods=["POST"]),
-        Route("/v1/files/outline", handle_files_outline, methods=["POST"]),
-        Route("/v1/files/read", handle_files_read, methods=["POST"]),
-        Route("/v1/files/read_batch", handle_files_read_batch, methods=["POST"]),
-        Route("/v1/files/read_image", handle_files_read_image, methods=["POST"]),
-        Route("/v1/office/read", handle_office_read, methods=["POST"]),
-        Route("/v1/office/write", handle_office_write, methods=["POST"]),
-        Route("/v1/files/patch", handle_files_patch, methods=["POST"]),
-        Route("/v1/files/patch_multi", handle_files_patch_multi, methods=["POST"]),
-        Route("/v1/files/write", handle_files_write, methods=["POST"]),
-        Route("/v1/files/move", handle_files_move, methods=["POST"]),
-        Route("/v1/files/delete", handle_files_delete, methods=["POST"]),
-        Route("/v1/net/local_http", handle_local_http, methods=["POST"]),
-        Route("/v1/desktop/handoff", handle_desktop_handoff, methods=["POST"]),
-        Route("/v1/shell", handle_shell, methods=["POST"]),
-        Route("/v1/exec", handle_exec, methods=["POST"]),
-        Route("/v1/procs/start", handle_procs_start, methods=["POST"]),
-        Route("/v1/procs/read", handle_procs_read, methods=["POST"]),
-        Route("/v1/procs/{proc_id}/read", handle_procs_read, methods=["POST"]),
-        Route("/v1/procs/write", handle_procs_write, methods=["POST"]),
-        Route("/v1/procs/{proc_id}/write", handle_procs_write, methods=["POST"]),
-        Route("/v1/procs/list", handle_procs_list, methods=["GET"]),
-        Route("/v1/procs/stop", handle_procs_stop, methods=["POST"]),
-        Route("/v1/checkpoints", handle_checkpoints_list, methods=["GET"]),
-        Route("/v1/checkpoints/{cp_id}/diff", handle_checkpoints_diff, methods=["GET", "POST"]),
-        Route("/v1/checkpoints/{cp_id}/restore", handle_checkpoints_restore, methods=["POST"]),
+        Route("/v1/files/list", _local_node_route(handle_files_list), methods=["GET"]),
+        Route("/v1/files/glob", _local_node_route(handle_files_glob), methods=["POST"]),
+        Route("/v1/files/search", _local_node_route(handle_files_search), methods=["POST"]),
+        Route("/v1/files/search_batch", _local_node_route(handle_files_search_batch), methods=["POST"]),
+        Route("/v1/files/outline", _local_node_route(handle_files_outline), methods=["POST"]),
+        Route("/v1/files/read", _local_node_route(handle_files_read), methods=["POST"]),
+        Route("/v1/files/read_batch", _local_node_route(handle_files_read_batch), methods=["POST"]),
+        Route("/v1/files/read_image", _local_node_route(handle_files_read_image), methods=["POST"]),
+        Route("/v1/office/read", _local_node_route(handle_office_read), methods=["POST"]),
+        Route("/v1/office/write", _local_node_route(handle_office_write), methods=["POST"]),
+        Route("/v1/files/patch", _local_node_route(handle_files_patch), methods=["POST"]),
+        Route("/v1/files/patch_multi", _local_node_route(handle_files_patch_multi), methods=["POST"]),
+        Route("/v1/files/write", _local_node_route(handle_files_write), methods=["POST"]),
+        Route("/v1/files/move", _local_node_route(handle_files_move), methods=["POST"]),
+        Route("/v1/files/delete", _local_node_route(handle_files_delete), methods=["POST"]),
+        Route("/v1/net/local_http", _local_node_route(handle_local_http), methods=["POST"]),
+        Route("/v1/desktop/handoff", _local_node_route(handle_desktop_handoff), methods=["POST"]),
+        Route("/v1/shell", _local_node_route(handle_shell), methods=["POST"]),
+        Route("/v1/exec", _local_node_route(handle_exec), methods=["POST"]),
+        Route("/v1/procs/start", _local_node_route(handle_procs_start), methods=["POST"]),
+        Route("/v1/procs/read", _local_node_route(handle_procs_read), methods=["POST"]),
+        Route("/v1/procs/{proc_id}/read", _local_node_route(handle_procs_read), methods=["POST"]),
+        Route("/v1/procs/write", _local_node_route(handle_procs_write), methods=["POST"]),
+        Route("/v1/procs/{proc_id}/write", _local_node_route(handle_procs_write), methods=["POST"]),
+        Route("/v1/procs/list", _local_node_route(handle_procs_list), methods=["GET"]),
+        Route("/v1/procs/stop", _local_node_route(handle_procs_stop), methods=["POST"]),
+        Route("/v1/checkpoints", _local_node_route(handle_checkpoints_list), methods=["GET"]),
+        Route("/v1/checkpoints/{cp_id}/diff", _local_node_route(handle_checkpoints_diff), methods=["GET", "POST"]),
+        Route("/v1/checkpoints/{cp_id}/restore", _local_node_route(handle_checkpoints_restore), methods=["POST"]),
         Route("/v1/memory", handle_memory_list, methods=["GET"]),
         Route("/v1/memory", handle_memory_save, methods=["POST"]),
         Route("/v1/memory/get", handle_memory_get, methods=["POST"]),
@@ -3402,10 +3541,10 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         Route("/v1/collab/leases", handle_collab_leases_list, methods=["GET"]),
         Route("/v1/collab/leases", handle_collab_leases_claim, methods=["POST"]),
         Route("/v1/collab/leases/release", handle_collab_leases_release, methods=["POST"]),
-        Route("/jobs", handle_jobs_create, methods=["POST"]),
-        Route("/jobs", handle_jobs_list, methods=["GET"]),
-        Route("/jobs/{job_id}", handle_jobs_get, methods=["GET"]),
-        Route("/jobs/{job_id}/cancel", handle_jobs_cancel, methods=["POST"]),
+        Route("/jobs", _local_node_route(handle_jobs_create), methods=["POST"]),
+        Route("/jobs", _local_node_route(handle_jobs_list), methods=["GET"]),
+        Route("/jobs/{job_id}", _local_node_route(handle_jobs_get), methods=["GET"]),
+        Route("/jobs/{job_id}/cancel", _local_node_route(handle_jobs_cancel), methods=["POST"]),
     ]
 
     mcp_handlers: dict[str, Any] = {
