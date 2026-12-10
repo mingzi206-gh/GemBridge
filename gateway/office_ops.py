@@ -25,6 +25,8 @@ import re
 import secrets
 import stat
 from typing import Any, Callable
+import urllib.parse
+import xml.etree.ElementTree as ET
 import zipfile
 
 DEFAULT_MAX_OUTPUT_CHARS = 32000
@@ -70,7 +72,12 @@ _DOCX_MAX_TABLE_CELLS = 10_000
 _DOCX_MAX_OPS = 500
 _DOCX_MAX_REPLACE_TEXT_GROWTH_CHARS = 2 * 1024 * 1024
 _EXCEL_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-_OOXML_EXTERNAL_TARGET_RE = re.compile(rb'targetmode\s*=\s*["\']\s*external\s*["\']', re.IGNORECASE)
+_ALLOWED_OOXML_HYPERLINK_REL_TYPES: frozenset[str] = frozenset(
+    {
+        "http://schemas.openxmlformats.org/officedocument/2006/relationships/hyperlink",
+        "http://purl.oclc.org/ooxml/officedocument/relationships/hyperlink",
+    }
+)
 _A1_COORD_RE = re.compile(r"^\$?[A-Za-z]{1,3}\$?[1-9][0-9]{0,6}$")
 
 PDF_MAGIC = b"%PDF-"
@@ -373,6 +380,73 @@ def _classify_xml_stream_chunk(chunk: bytes, *, is_first_chunk: bool) -> bool | 
     return stripped.startswith(b"<")
 
 
+def _is_safe_external_hyperlink_target(raw_target: str) -> bool:
+    if not raw_target:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw_target):
+        return False
+    if "\\" in raw_target or raw_target.startswith("//"):
+        return False
+    low = raw_target.lower()
+    if low.startswith("file:"):
+        return False
+    if low.startswith("http://") or low.startswith("https://"):
+        parsed = urllib.parse.urlsplit(raw_target)
+        return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
+    if low.startswith("mailto:"):
+        rest = raw_target[len("mailto:") :]
+        return bool(rest) and not rest.startswith(("/", "\\"))
+    return False
+
+
+def _validate_ooxml_rels(rels_bytes: bytes, ext: str) -> None:
+    try:
+        root = ET.fromstring(rels_bytes)
+    except (ET.ParseError, UnicodeError, ValueError) as exc:
+        raise OfficeValidationError(
+            f"Malformed OOXML relationship XML (.rels) inside {ext} archive: {exc}",
+            hint=f"Verify the {ext} archive has valid OOXML relationship metadata.",
+        ) from exc
+
+    if root.tag.rsplit("}", 1)[-1] != "Relationships":
+        raise OfficeValidationError(
+            f"Invalid OOXML relationship root element inside {ext} archive",
+            hint=f"Verify the {ext} archive has valid OOXML relationship metadata.",
+        )
+
+    for el in root.iter():
+        attrs = {k.rsplit("}", 1)[-1].lower(): v for k, v in el.attrib.items()}
+        rel_type_low = (attrs.get("type") or "").strip().lower()
+        if "vbaproject" in rel_type_low:
+            raise OfficeValidationError(
+                f"Embedded VBA macro relationship/content-type detected inside {ext} archive and blocked for security",
+                hint="Strip macros and save as a clean macro-free .xlsx or .docx file.",
+            )
+        target_mode = (attrs.get("targetmode") or "").strip().lower()
+        raw_target = attrs.get("target") or ""
+        if target_mode in ("", "internal"):
+            if raw_target.strip().lower().startswith("file:") or raw_target.lstrip().startswith("\\\\"):
+                raise OfficeValidationError(
+                    f"Unsafe OOXML relationship target detected inside {ext} archive and blocked for security",
+                    hint="Remove file:// or UNC targets from the document.",
+                )
+            continue
+
+        el_local = el.tag.rsplit("}", 1)[-1]
+        if (
+            target_mode == "external"
+            and el_local == "Relationship"
+            and rel_type_low in _ALLOWED_OOXML_HYPERLINK_REL_TYPES
+            and _is_safe_external_hyperlink_target(raw_target)
+        ):
+            continue
+
+        raise OfficeValidationError(
+            f"External OOXML relationship target (TargetMode='External') detected inside {ext} archive and blocked for security",
+            hint="Remove external templates, links, media, or non-HTTP(S)/mailto targets from the document.",
+        )
+
+
 def _validate_magic_and_archive(
     raw: bytes,
     ext: str,
@@ -443,6 +517,7 @@ def _validate_magic_and_archive(
             is_xml: bool | None = True if (is_rels or fname_low.endswith(".xml")) else None
             first_chunk = True
             tail = b""
+            rels_chunks: list[bytes] | None = [] if is_rels else None
             try:
                 with zf.open(zinfo, "r") as entry_fp:
                     while True:
@@ -456,6 +531,8 @@ def _validate_magic_and_archive(
                                 f"{max_mib} MiB limit (zip bomb blocked)",
                                 hint="Archive decompression ratio exceeded safety guardrails.",
                             )
+                        if rels_chunks is not None:
+                            rels_chunks.append(chunk)
                         if is_xml is None:
                             is_xml = _classify_xml_stream_chunk(chunk, is_first_chunk=first_chunk)
                         first_chunk = False
@@ -471,12 +548,9 @@ def _validate_magic_and_archive(
                                     f"Embedded VBA macro relationship/content-type detected inside {ext} archive and blocked for security",
                                     hint="Strip macros and save as a clean macro-free .xlsx or .docx file.",
                                 )
-                            if is_rels and _OOXML_EXTERNAL_TARGET_RE.search(probe):
-                                raise OfficeValidationError(
-                                    f"External OOXML relationship target (TargetMode='External') detected inside {ext} archive and blocked for security",
-                                    hint="Remove external links or remote templates from the document.",
-                                )
                             tail = probe[-96:]
+                if rels_chunks is not None:
+                    _validate_ooxml_rels(b"".join(rels_chunks), ext)
             except OfficeError:
                 raise
             except Exception as exc:
@@ -1178,6 +1252,7 @@ def _apply_docx_edits(raw: bytes | None, params: dict[str, Any], *, create_if_mi
     applied = 0
     replacements_total = 0
     replace_growth_chars = 0
+    total_table_cells = 0
 
     for op in ops:
         act = str(op.get("action") or "").strip().lower()
@@ -1318,10 +1393,12 @@ def _apply_docx_edits(raw: bytes | None, params: dict[str, Any], *, create_if_mi
                 raise OfficePayloadTooLargeError(
                     f"append_table column count ({n_cols}) exceeds limit ({_DOCX_MAX_TABLE_COLS})"
                 )
-            if n_rows * n_cols > _DOCX_MAX_TABLE_CELLS:
+            op_cells = n_rows * n_cols
+            if op_cells > _DOCX_MAX_TABLE_CELLS or (total_table_cells + op_cells) > _DOCX_MAX_TABLE_CELLS:
                 raise OfficePayloadTooLargeError(
-                    f"append_table total cells ({n_rows * n_cols}) exceeds limit ({_DOCX_MAX_TABLE_CELLS})"
+                    f"append_table total cells ({total_table_cells + op_cells}) exceeds limit ({_DOCX_MAX_TABLE_CELLS})"
                 )
+            total_table_cells += op_cells
             tbl = doc.add_table(rows=n_rows, cols=n_cols)
             for r_i, r_vals in enumerate(rows):
                 for c_i, val in enumerate(r_vals):

@@ -256,7 +256,27 @@ class TestDesktopBridge(unittest.TestCase):
     def test_open_file_blocks_executable_extensions_and_outside_paths(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gb_desk_open_") as td:
             ws = Path(td)
-            for ext in (".exe", ".bat", ".cmd", ".ps1", ".py", ".sh", ".vbs", ".lnk", ".js", ".msi"):
+            for ext in (
+                ".exe",
+                ".bat",
+                ".cmd",
+                ".ps1",
+                ".py",
+                ".sh",
+                ".vbs",
+                ".lnk",
+                ".js",
+                ".msi",
+                ".xlsm",
+                ".docm",
+                ".pptm",
+                ".xlam",
+                ".xlsb",
+                ".xltm",
+                ".dotm",
+                ".iqy",
+                ".slk",
+            ):
                 f = ws / f"payload{ext}"
                 f.write_text("x", encoding="utf-8")
                 with self.subTest(ext=ext):

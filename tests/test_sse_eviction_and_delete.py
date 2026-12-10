@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 import tempfile
 import unittest
+from unittest import mock
 
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
@@ -307,6 +308,106 @@ class TestSSEEvictionAndDeleteTeardown(unittest.TestCase):
             self.assertEqual(self.hub.active_count(), 1)
 
         asyncio.run(_run())
+
+    def test_unauth_delete_noop_audit_works_under_60s_vm_uptime(self) -> None:
+        fake_sid = f"lagk_mcp_{secrets.token_hex(16)}"
+        with mock.patch.object(mcp_server.time, "monotonic", return_value=12.5):
+            st1, _, _ = asyncio.run(
+                _asgi_request(self.app, "DELETE", "/mcp", headers={"Mcp-Session-Id": fake_sid}, client_ip="10.0.0.42")
+            )
+            st2, _, _ = asyncio.run(
+                _asgi_request(self.app, "DELETE", "/mcp", headers={"Mcp-Session-Id": fake_sid}, client_ip="10.0.0.42")
+            )
+        self.assertEqual((st1, st2), (204, 204))
+        noop_audits = [
+            e for e in self.audit_events
+            if e[0] == "10.0.0.42" and e[1] == "DELETE" and e[3] == 204 and e[4].get("closed_streams") == 0
+        ]
+        self.assertEqual(len(noop_audits), 1)
+
+    def test_authenticated_delete_clears_cached_client_name_across_rotated_tokens(self) -> None:
+        tok_old = "tok_old_" + secrets.token_hex(16)
+        tok_new = "tok_new_" + secrets.token_hex(16)
+        seen_client_names: list[str | None] = []
+
+        def _check_auth_multi(req):
+            seen_client_names.append(getattr(req.state, "mcp_session_client_name", None))
+            auth = (req.headers.get("authorization") or "").strip()
+            if auth in (f"Bearer {tok_old}", f"Bearer {tok_new}"):
+                return True, None
+            return False, JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+
+        routes = mcp_server.build_mcp_and_oauth_routes(
+            oauth_store=self.store,
+            workspace_root=self.tmp_dir,
+            public_url_configured="https://gw.example",
+            bind_port=8787,
+            trusted_proxy_hops=1,
+            api_token=tok_new,
+            check_auth=_check_auth_multi,
+            record_auth_failure=lambda _ip: None,
+            is_ip_rate_limited=lambda _ip: False,
+            client_ip=lambda req: req.client.host if req.client else "127.0.0.1",
+            audit_event=lambda *_a, **_kw: None,
+            max_body_bytes=1024 * 1024,
+            handlers={},
+            notification_hub=self.hub,
+        )
+        app = Starlette(routes=routes)
+
+        st_init, hdrs_init, _ = asyncio.run(
+            _asgi_request(
+                app,
+                "POST",
+                "/mcp",
+                payload={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "cursor-ide"}},
+                },
+                headers={"Authorization": f"Bearer {tok_old}"},
+            )
+        )
+        self.assertEqual(st_init, 200)
+        sid = hdrs_init["mcp-session-id"]
+
+        # Before DELETE: tok_old sees cached client name
+        seen_client_names.clear()
+        st_ping, _, _ = asyncio.run(
+            _asgi_request(
+                app,
+                "POST",
+                "/mcp",
+                payload={"jsonrpc": "2.0", "id": 2, "method": "ping"},
+                headers={"Authorization": f"Bearer {tok_old}", "Mcp-Session-Id": sid},
+            )
+        )
+        self.assertEqual(st_ping, 200)
+        self.assertEqual(seen_client_names[-1], "cursor-ide")
+
+        # Authenticated DELETE using rotated tok_new must purge (tok_old, sid) entry too
+        st_del, _, _ = asyncio.run(
+            _asgi_request(
+                app,
+                "DELETE",
+                "/mcp",
+                headers={"Authorization": f"Bearer {tok_new}", "Mcp-Session-Id": sid},
+            )
+        )
+        self.assertEqual(st_del, 200)
+
+        seen_client_names.clear()
+        asyncio.run(
+            _asgi_request(
+                app,
+                "POST",
+                "/mcp",
+                payload={"jsonrpc": "2.0", "id": 3, "method": "ping"},
+                headers={"Authorization": f"Bearer {tok_old}", "Mcp-Session-Id": sid},
+            )
+        )
+        self.assertIsNone(seen_client_names[-1])
 
 
 if __name__ == "__main__":

@@ -2565,8 +2565,8 @@ def build_mcp_and_oauth_routes(
     def _audit_unauth_delete_noop(ip: str) -> None:
         now = time.monotonic()
         with _unauth_delete_audit_lock:
-            last = _unauth_delete_audit_last.get(ip, 0.0)
-            if now - last < 60.0:
+            last = _unauth_delete_audit_last.get(ip)
+            if last is not None and now - last < 60.0:
                 return
             if len(_unauth_delete_audit_last) >= 256:
                 cutoff = now - 60.0
@@ -2610,7 +2610,7 @@ def build_mcp_and_oauth_routes(
         raw_sid = request.headers.get("mcp-session-id", "").strip()
         existing_sid = raw_sid if _SAFE_SESSION_ID_RE.match(raw_sid) else ""
         if existing_sid:
-            _forget_session_client_name(request, existing_sid)
+            _forget_session_by_id(existing_sid)
             _consume_issued_session(existing_sid)
         closed = notify_hub.close_session(existing_sid) if existing_sid else 0
         audit_event(client_ip(request), "DELETE", "/mcp", 200, {"session_id": existing_sid, "closed_streams": closed})

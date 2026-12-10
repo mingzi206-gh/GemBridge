@@ -85,6 +85,15 @@ BLOCKED_OPEN_FILE_EXTENSIONS: frozenset[str] = frozenset(
         ".cpl",
         ".inf",
         ".scf",
+        ".xlsm",
+        ".docm",
+        ".pptm",
+        ".xlam",
+        ".xlsb",
+        ".xltm",
+        ".dotm",
+        ".iqy",
+        ".slk",
     }
 )
 
