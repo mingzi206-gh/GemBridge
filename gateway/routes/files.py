@@ -24,6 +24,8 @@ from ..exec_policy import _decode_bytes
 from ..file_ops import (
     _PatchPlanError,
     _atomic_write_bytes,
+    _checkpoint_path_validator,
+    _checkpoint_sensitive_filter,
     _checkpoint_target_paths,
     _collect_write_advisories,
     _detect_image_mime,
@@ -40,7 +42,6 @@ from ..file_ops import (
 from ..security import (
     BodyTooLargeError,
     _check_auth_async,
-    _check_write_allowed,
     _client_ip,
     _error_json,
     _is_link_or_junction,
@@ -49,6 +50,7 @@ from ..security import (
     _read_json_body,
     audit_event,
     get_caller_identity,
+    resolve_effective_profile,
     resolve_workspace_path,
     resolve_workspace_path_with_root,
 )
@@ -56,6 +58,7 @@ from ._common import (
     _finalize_patch_with_verify,
     _prevalidate_patch_verify,
     _record_auto_activity,
+    require_write_access,
 )
 
 
@@ -653,13 +656,16 @@ async def handle_files_patch_multi(ctx: GatewayContext, request: Request) -> JSO
         assert err is not None
         return err
     ip = _client_ip(ctx, request)
-    w_err = _check_write_allowed(ctx, ip, "POST", "/v1/files/patch_multi")
+    w_err = require_write_access(ctx, request, endpoint="/v1/files/patch_multi")
     if w_err is not None:
         return w_err
+    eff_profile = resolve_effective_profile(ctx, request)
     caller = get_caller_identity(request)
     try:
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
-        verify_spec, rollback_on_fail, compact_flag, max_v_chars = _prevalidate_patch_verify(ctx, body)
+        verify_spec, rollback_on_fail, compact_flag, max_v_chars = _prevalidate_patch_verify(
+            ctx, body, effective_profile=eff_profile
+        )
         post_hashes: dict[Path, str] = {}
         resp = await _execute_multi_file_patch(
             ctx,
@@ -668,6 +674,7 @@ async def handle_files_patch_multi(ctx: GatewayContext, request: Request) -> JSO
             body.get("files"),
             caller=caller,
             post_hashes_out=post_hashes,
+            effective_profile=eff_profile,
         )
         return await _finalize_patch_with_verify(
             ctx,
@@ -680,6 +687,7 @@ async def handle_files_patch_multi(ctx: GatewayContext, request: Request) -> JSO
             max_v_chars,
             post_hashes=post_hashes,
             caller=caller,
+            effective_profile=eff_profile,
         )
     except _PatchPlanError as e:
         return _error_json(ctx, e.status, str(e), hint=e.hint)
@@ -700,13 +708,16 @@ async def handle_files_patch(ctx: GatewayContext, request: Request) -> JSONRespo
         assert err is not None
         return err
     ip = _client_ip(ctx, request)
-    w_err = _check_write_allowed(ctx, ip, "POST", "/v1/files/patch")
+    w_err = require_write_access(ctx, request, endpoint="/v1/files/patch")
     if w_err is not None:
         return w_err
+    eff_profile = resolve_effective_profile(ctx, request)
     caller = get_caller_identity(request)
     try:
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
-        verify_spec, rollback_on_fail, compact_flag, max_v_chars = _prevalidate_patch_verify(ctx, body)
+        verify_spec, rollback_on_fail, compact_flag, max_v_chars = _prevalidate_patch_verify(
+            ctx, body, effective_profile=eff_profile
+        )
         if "files" in body and body.get("files") is not None:
             post_hashes_m: dict[Path, str] = {}
             resp = await _execute_multi_file_patch(
@@ -716,6 +727,7 @@ async def handle_files_patch(ctx: GatewayContext, request: Request) -> JSONRespo
                 body.get("files"),
                 caller=caller,
                 post_hashes_out=post_hashes_m,
+                effective_profile=eff_profile,
             )
             return await _finalize_patch_with_verify(
                 ctx,
@@ -728,6 +740,7 @@ async def handle_files_patch(ctx: GatewayContext, request: Request) -> JSONRespo
                 max_v_chars,
                 post_hashes=post_hashes_m,
                 caller=caller,
+                effective_profile=eff_profile,
             )
         raw_path = str(body.get("path", ""))
         edits = body.get("edits")
@@ -735,13 +748,16 @@ async def handle_files_patch(ctx: GatewayContext, request: Request) -> JSONRespo
         def _locked_single_patch() -> tuple[dict[str, Any], str | None, dict[Path, str], dict[str, Any]]:
             if not isinstance(edits, list) or not edits:
                 raise _PatchPlanError(400, f"edits must be a non-empty list ({raw_path})")
-            pre_res, _ = resolve_workspace_path(ctx, raw_path, for_write=True, must_exist=True)
+            pre_res, _ = resolve_workspace_path(
+                ctx, raw_path, for_write=True, must_exist=True, effective_profile=eff_profile
+            )
             with ctx.acquire_path_locks([pre_res]):
-                plan_local = _plan_single_file_patch(ctx, raw_path, edits)
+                plan_local = _plan_single_file_patch(ctx, raw_path, edits, effective_profile=eff_profile)
                 cp_local = _safe_create_checkpoint(
                     ctx,
                     "files_patch",
                     [(plan_local["resolved"], plan_local["rel"])],
+                    effective_profile=eff_profile,
                 )
                 _atomic_write_bytes(plan_local["resolved"], plan_local["out_bytes"])
                 hashes_local = {plan_local["resolved"]: hashlib.sha256(plan_local["out_bytes"]).hexdigest()}
@@ -777,6 +793,7 @@ async def handle_files_patch(ctx: GatewayContext, request: Request) -> JSONRespo
             max_v_chars,
             post_hashes=post_hashes,
             caller=caller,
+            effective_profile=eff_profile,
         )
     except _PatchPlanError as e:
         return _error_json(ctx, e.status, str(e), hint=e.hint)
@@ -797,16 +814,19 @@ async def handle_files_write(ctx: GatewayContext, request: Request) -> JSONRespo
         assert err is not None
         return err
     ip = _client_ip(ctx, request)
-    w_err = _check_write_allowed(ctx, ip, "POST", "/v1/files/write")
+    w_err = require_write_access(ctx, request, endpoint="/v1/files/write")
     if w_err is not None:
         return w_err
+    eff_profile = resolve_effective_profile(ctx, request)
     caller = get_caller_identity(request)
     try:
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
         content = body.get("content")
         if not isinstance(content, str):
             return _error_json(ctx, 400, "content must be a string")
-        resolved, rel = resolve_workspace_path(ctx, str(body.get("path", "")), for_write=True)
+        resolved, rel = resolve_workspace_path(
+            ctx, str(body.get("path", "")), for_write=True, effective_profile=eff_profile
+        )
         overwrite = bool(body.get("overwrite", False))
         out_bytes = content.encode("utf-8")
         if len(out_bytes) > ctx.max_file_write_bytes:
@@ -823,7 +843,9 @@ async def handle_files_write(ctx: GatewayContext, request: Request) -> JSONRespo
                     return None, 400, "Cannot overwrite a directory", {}
                 if resolved.exists() and not overwrite:
                     return None, 409, "File already exists (pass overwrite:true)", {}
-                cp_local = _safe_create_checkpoint(ctx, "files_write", [(resolved, rel)])
+                cp_local = _safe_create_checkpoint(
+                    ctx, "files_write", [(resolved, rel)], effective_profile=eff_profile
+                )
                 _atomic_write_bytes(resolved, out_bytes)
             advisories_local = _collect_write_advisories(ctx, [rel], [resolved], caller)
             return cp_local, None, "", advisories_local
@@ -951,9 +973,10 @@ async def handle_files_move(ctx: GatewayContext, request: Request) -> JSONRespon
         assert err is not None
         return err
     ip = _client_ip(ctx, request)
-    w_err = _check_write_allowed(ctx, ip, "POST", "/v1/files/move")
+    w_err = require_write_access(ctx, request, endpoint="/v1/files/move")
     if w_err is not None:
         return w_err
+    eff_profile = resolve_effective_profile(ctx, request)
     caller = get_caller_identity(request)
     try:
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
@@ -963,10 +986,10 @@ async def handle_files_move(ctx: GatewayContext, request: Request) -> JSONRespon
             return _error_json(ctx, 400, "Both 'src' and 'dst' paths are required")
         overwrite = bool(body.get("overwrite", False))
         src_res, src_rel, src_base_root, _ = resolve_workspace_path_with_root(
-            ctx, src_raw, for_write=True, must_exist=True, reject_links=True
+            ctx, src_raw, for_write=True, must_exist=True, reject_links=True, effective_profile=eff_profile
         )
         dst_res, dst_rel, _, _ = resolve_workspace_path_with_root(
-            ctx, dst_raw, for_write=True, must_exist=False, reject_links=True
+            ctx, dst_raw, for_write=True, must_exist=False, reject_links=True, effective_profile=eff_profile
         )
         if _is_link_or_junction(src_res):
             return _error_json(ctx, 403, "Refusing to move symlink or junction")
@@ -1000,7 +1023,9 @@ async def handle_files_move(ctx: GatewayContext, request: Request) -> JSONRespon
                         return None, 409, "Cannot overwrite an existing file with a directory", {}
                     if not overwrite:
                         return None, 409, "Destination already exists (pass overwrite:true)", {}
-                cp_local = _safe_create_checkpoint(ctx, "files_move", [(src_res, src_rel), (dst_res, dst_rel)])
+                cp_local = _safe_create_checkpoint(
+                    ctx, "files_move", [(src_res, src_rel), (dst_res, dst_rel)], effective_profile=eff_profile
+                )
                 dst_res.parent.mkdir(parents=True, exist_ok=True)
                 if src_res.is_file() and dst_res.exists() and overwrite:
                     try:
@@ -1063,9 +1088,10 @@ async def handle_files_delete(ctx: GatewayContext, request: Request) -> JSONResp
         assert err is not None
         return err
     ip = _client_ip(ctx, request)
-    w_err = _check_write_allowed(ctx, ip, "POST", "/v1/files/delete")
+    w_err = require_write_access(ctx, request, endpoint="/v1/files/delete")
     if w_err is not None:
         return w_err
+    eff_profile = resolve_effective_profile(ctx, request)
     caller = get_caller_identity(request)
     try:
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
@@ -1075,7 +1101,7 @@ async def handle_files_delete(ctx: GatewayContext, request: Request) -> JSONResp
         allow_empty_dir = bool(body.get("allow_empty_dir", False))
         recursive = bool(body.get("recursive", False))
         resolved, rel, base_root, _ = resolve_workspace_path_with_root(
-            ctx, raw_path, for_write=True, must_exist=True, reject_links=True
+            ctx, raw_path, for_write=True, must_exist=True, reject_links=True, effective_profile=eff_profile
         )
         if _is_link_or_junction(resolved):
             return _error_json(ctx, 403, "Refusing to delete symlink or junction")
@@ -1096,7 +1122,9 @@ async def handle_files_delete(ctx: GatewayContext, request: Request) -> JSONResp
                         ):
                             return None, "", 403, f"Refusing recursive delete of protected system or home directory: {rel}", "", {}
                         _validate_recursive_delete_subtree(ctx, resolved, base_root)
-                        cp_local = _safe_create_checkpoint(ctx, "files_delete", [(resolved, rel)])
+                        cp_local = _safe_create_checkpoint(
+                            ctx, "files_delete", [(resolved, rel)], effective_profile=eff_profile
+                        )
                         shutil.rmtree(resolved)
                         del_type = "dir_recursive"
                     elif not allow_empty_dir:
@@ -1118,11 +1146,15 @@ async def handle_files_delete(ctx: GatewayContext, request: Request) -> JSONResp
                             {},
                         )
                     else:
-                        cp_local = _safe_create_checkpoint(ctx, "files_delete", [(resolved, rel)])
+                        cp_local = _safe_create_checkpoint(
+                            ctx, "files_delete", [(resolved, rel)], effective_profile=eff_profile
+                        )
                         resolved.rmdir()
                         del_type = "dir"
                 elif resolved.is_file():
-                    cp_local = _safe_create_checkpoint(ctx, "files_delete", [(resolved, rel)])
+                    cp_local = _safe_create_checkpoint(
+                        ctx, "files_delete", [(resolved, rel)], effective_profile=eff_profile
+                    )
                     resolved.unlink()
                     del_type = "file"
                 else:
@@ -1195,17 +1227,24 @@ async def handle_checkpoints_restore(ctx: GatewayContext, request: Request) -> J
         return err
     ip = _client_ip(ctx, request)
     cp_id = (request.path_params.get("cp_id") or "").strip()
-    w_err = _check_write_allowed(ctx, ip, "POST", f"/v1/checkpoints/{cp_id}/restore")
+    w_err = require_write_access(ctx, request, endpoint=f"/v1/checkpoints/{cp_id}/restore")
     if w_err is not None:
         return w_err
+    eff_profile = resolve_effective_profile(ctx, request)
     caller = get_caller_identity(request)
     try:
+        def _eff_restore_validator(target: Path) -> bool:
+            return (
+                _checkpoint_path_validator(ctx, target, effective_profile=eff_profile)
+                and not _checkpoint_sensitive_filter(ctx, target, effective_profile=eff_profile)
+            )
+
         def _locked_restore() -> dict[str, Any]:
             targets = _checkpoint_target_paths(ctx, cp_id)
             if targets:
                 with ctx.acquire_path_locks(targets):
-                    return ctx.checkpoints.restore_checkpoint(cp_id)
-            return ctx.checkpoints.restore_checkpoint(cp_id)
+                    return ctx.checkpoints.restore_checkpoint(cp_id, path_validator=_eff_restore_validator)
+            return ctx.checkpoints.restore_checkpoint(cp_id, path_validator=_eff_restore_validator)
 
         res = await asyncio.to_thread(_locked_restore)
         audit_event(ctx, ip, "POST", f"/v1/checkpoints/{cp_id}/restore", 200, {"cp_id": cp_id})

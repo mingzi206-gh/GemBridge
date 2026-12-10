@@ -54,8 +54,10 @@ from .exec_policy import (
 )
 from .jobs_store import _db_exec
 from .security import (
+    ALWAYS_WRITE_PROTECTED_ROOT_FILES,
     SUBDIR_GOVERNANCE_NAMES,
     SUBDIR_GOVERNANCE_SUBPATHS,
+    WRITE_PROTECTED_ROOT_FILES,
     BodyTooLargeError,
     GatewayPermissionError,
     _active_write_protected_root_files,
@@ -823,7 +825,24 @@ def _read_bounded_image(ctx: GatewayContext, path: Path) -> bytes:
     return raw
 
 
-def _checkpoint_sensitive_filter(ctx: GatewayContext, target: Path) -> bool:
+def _effective_write_protected_root_files(
+    ctx: GatewayContext,
+    *,
+    effective_profile: str | None = None,
+) -> set[str]:
+    if effective_profile is None:
+        return _active_write_protected_root_files(ctx)
+    if effective_profile.strip().lower() == "power":
+        return set(ALWAYS_WRITE_PROTECTED_ROOT_FILES)
+    return set(WRITE_PROTECTED_ROOT_FILES)
+
+
+def _checkpoint_sensitive_filter(
+    ctx: GatewayContext,
+    target: Path,
+    *,
+    effective_profile: str | None = None,
+) -> bool:
     """Return True if target is sensitive, protected, or outside active workspace/mounts."""
     try:
         if _is_link_or_junction(target):
@@ -831,6 +850,7 @@ def _checkpoint_sensitive_filter(ctx: GatewayContext, target: Path) -> bool:
         resolved = target.resolve(strict=False)
         ws = ctx.get_workspace_root()
         matched_root: Path | None = None
+        matched_prefix = ""
         try:
             resolved.relative_to(ws)
             matched_root = ws
@@ -840,6 +860,7 @@ def _checkpoint_sensitive_filter(ctx: GatewayContext, target: Path) -> bool:
                 try:
                     resolved.relative_to(eroot)
                     matched_root = eroot
+                    matched_prefix = f"@{m['alias']}"
                     break
                 except ValueError:
                     continue
@@ -849,12 +870,25 @@ def _checkpoint_sensitive_filter(ctx: GatewayContext, target: Path) -> bool:
         rel_posix = rel.as_posix() if str(rel) != "." else ""
         if not rel_posix:
             return True
-        return _is_sensitive_path(ctx, resolved, rel_posix, base_root=matched_root)
+        if _is_sensitive_path(ctx, resolved, rel_posix, base_root=matched_root):
+            return True
+        if (
+            effective_profile is not None
+            and not matched_prefix
+            and rel_posix.lower() in _effective_write_protected_root_files(ctx, effective_profile=effective_profile)
+        ):
+            return True
+        return False
     except Exception:
         return True
 
 
-def _checkpoint_path_validator(ctx: GatewayContext, target: Path) -> bool:
+def _checkpoint_path_validator(
+    ctx: GatewayContext,
+    target: Path,
+    *,
+    effective_profile: str | None = None,
+) -> bool:
     """Validate that a checkpoint target stays inside live workspace or a writable (:rw) mount with safe ancestors."""
     try:
         if runtime_extras._has_link_or_junction_ancestor(target):
@@ -887,7 +921,7 @@ def _checkpoint_path_validator(ctx: GatewayContext, target: Path) -> bool:
         if _is_sensitive_path(ctx, resolved, rel_posix, base_root=matched_root):
             return False
         low_rel = rel_posix.lower()
-        if not matched_prefix and low_rel in _active_write_protected_root_files(ctx):
+        if not matched_prefix and low_rel in _effective_write_protected_root_files(ctx, effective_profile=effective_profile):
             return False
         if ctx.protect_subdir_governance:
             if resolved.name.lower() in SUBDIR_GOVERNANCE_NAMES or any(
@@ -899,12 +933,20 @@ def _checkpoint_path_validator(ctx: GatewayContext, target: Path) -> bool:
         return False
 
 
-def _safe_create_checkpoint(ctx: GatewayContext, action: str, targets: Sequence[tuple[Path, ...] | Path]) -> str | None:
+def _safe_create_checkpoint(
+    ctx: GatewayContext,
+    action: str,
+    targets: Sequence[tuple[Path, ...] | Path],
+    *,
+    effective_profile: str | None = None,
+) -> str | None:
     try:
         cp = ctx.checkpoints.create_checkpoint(
             action,
             targets,
-            sensitive_filter=lambda target: _checkpoint_sensitive_filter(ctx, target),
+            sensitive_filter=lambda target: _checkpoint_sensitive_filter(
+                ctx, target, effective_profile=effective_profile
+            ),
         )
         return str(cp["id"]) if cp else None
     except Exception as exc:
@@ -998,10 +1040,18 @@ class _PatchPlanError(Exception):
         self.hint = hint
 
 
-def _plan_single_file_patch(ctx: GatewayContext, raw_path: str, edits: Any) -> dict[str, Any]:
+def _plan_single_file_patch(
+    ctx: GatewayContext,
+    raw_path: str,
+    edits: Any,
+    *,
+    effective_profile: str | None = None,
+) -> dict[str, Any]:
     if not isinstance(edits, list) or not edits:
         raise _PatchPlanError(400, f"edits must be a non-empty list ({raw_path})")
-    resolved, rel = resolve_workspace_path(ctx, raw_path, for_write=True, must_exist=True)
+    resolved, rel = resolve_workspace_path(
+        ctx, raw_path, for_write=True, must_exist=True, effective_profile=effective_profile
+    )
     if not resolved.is_file():
         raise _PatchPlanError(400, f"Target path is not a regular file: {rel}")
     st_size = resolved.stat().st_size
@@ -1067,6 +1117,7 @@ async def _execute_multi_file_patch(
     *,
     caller: Any | None = None,
     post_hashes_out: dict[Path, str] | None = None,
+    effective_profile: str | None = None,
 ) -> JSONResponse:
     if not isinstance(files_spec, list) or not files_spec:
         return _error_json(ctx, 400, "'files' must be a non-empty list of {path, edits}")
@@ -1083,7 +1134,7 @@ async def _execute_multi_file_patch(
             raw_p = str(item.get("path", "")).strip()
             if not raw_p:
                 raise _PatchPlanError(400, f"files[{f_idx}].path is required")
-            plan = _plan_single_file_patch(ctx, raw_p, item.get("edits"))
+            plan = _plan_single_file_patch(ctx, raw_p, item.get("edits"), effective_profile=effective_profile)
             norm_k = os.path.normcase(str(plan["resolved"]))
             if norm_k in seen_resolved:
                 raise _PatchPlanError(
@@ -1129,7 +1180,9 @@ async def _execute_multi_file_patch(
             raw_p = str(item.get("path", "")).strip()
             if not raw_p:
                 raise _PatchPlanError(400, f"files[{f_idx}].path is required")
-            res_p, _ = resolve_workspace_path(ctx, raw_p, for_write=True, must_exist=True)
+            res_p, _rel_p = resolve_workspace_path(
+                ctx, raw_p, for_write=True, must_exist=True, effective_profile=effective_profile
+            )
             lock_paths.append(res_p)
         with ctx.acquire_path_locks(lock_paths):
             plans = _plan_all()
@@ -1137,6 +1190,7 @@ async def _execute_multi_file_patch(
                 ctx,
                 "files_patch_multi",
                 [(p["resolved"], p["rel"], p["orig_bytes"]) for p in plans],
+                effective_profile=effective_profile,
             )
             commit_err = _commit_all(plans)
             post_hashes: dict[Path, str] = {}

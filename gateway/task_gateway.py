@@ -175,6 +175,18 @@ def create_app(
     rest_routes_list, mcp_handlers = build_rest_routes(ctx)
     ui_routes_list = build_ui_bridge(ctx)
 
+    def _get_mcp_runtime_state_with_profile() -> dict[str, Any]:
+        st = ui_bridge._get_mcp_runtime_state(ctx)
+        st["security_profile"] = ctx.runtime.get_security_profile()
+        st["writes_paused"] = ctx.is_writes_paused()
+        return st
+
+    def _get_mcp_capability_state_with_profile() -> dict[str, Any]:
+        st = ui_bridge._get_mcp_capability_state(ctx)
+        st["security_profile"] = ctx.runtime.get_security_profile()
+        st["writes_paused"] = ctx.is_writes_paused()
+        return st
+
     mcp_oauth_routes = mcp_server.build_mcp_and_oauth_routes(
         oauth_store=ctx.oauth_store,
         workspace_root=ctx.runtime.get_workspace_root(),
@@ -191,8 +203,8 @@ def create_app(
         max_body_bytes=ctx.max_request_body_bytes,
         allow_shell=ctx.runtime.is_allow_shell(),
         read_only=ctx.runtime.is_read_only(),
-        get_runtime_state=functools.partial(ui_bridge._get_mcp_runtime_state, ctx),
-        get_capability_state=functools.partial(ui_bridge._get_mcp_capability_state, ctx),
+        get_runtime_state=_get_mcp_runtime_state_with_profile,
+        get_capability_state=_get_mcp_capability_state_with_profile,
         mcp_hub=ctx.mcp_hub,
         shutdown_event=ctx.shutdown_event,
         notification_hub=ctx.notify_hub,

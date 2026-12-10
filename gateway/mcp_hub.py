@@ -1743,6 +1743,51 @@ class McpHub:
             "isError": False,
         }
 
+    def is_bridged_tool_readonly(self, name: str, arguments: dict[str, Any] | None = None) -> bool:
+        """
+        Fail-closed read-only check for dynamically exposed Hub tools and Hub meta-tools.
+
+        Returns True ONLY when the resolved enabled server + cached tool definition is explicitly
+        confirmed read-only by `_is_bridged_tool_readonly(cfg, tool_def)` (or `mcp_hub_search`
+        when at least one catalog server is enabled). Unknown, disabled, uncached, or mutating
+        tools strictly return False.
+        """
+        tname = str(name or "").strip()
+        if not tname:
+            return False
+
+        if tname == "mcp_hub_search":
+            return self._has_enabled_catalog_server()
+
+        with self._config_lock:
+            if tname == "mcp_hub_call":
+                has_cat = any(
+                    bool(entry.get("enabled", False)) and entry.get("mode") == "catalog"
+                    for entry in self._servers.values()
+                )
+                if not has_cat or not isinstance(arguments, dict):
+                    return False
+                srv_name = str(arguments.get("server") or "").strip()
+                raw_tool = str(arguments.get("tool") or "").strip()
+                if not srv_name or not raw_tool:
+                    return False
+            else:
+                target = self._exposed_index.get(tname)
+                if target is None:
+                    return False
+                srv_name, raw_tool = target
+
+            cfg = self._servers.get(srv_name)
+            if not isinstance(cfg, dict) or not cfg.get("enabled", False):
+                return False
+            tool_def = next(
+                (t for t in cfg.get("cached_tools", []) if isinstance(t, dict) and str(t.get("name")) == raw_tool),
+                None,
+            )
+            if tool_def is None:
+                return False
+            return bool(_is_bridged_tool_readonly(cfg, tool_def))
+
     async def handle_meta_or_bridged_call(
         self,
         name: str,

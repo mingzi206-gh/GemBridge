@@ -55,18 +55,19 @@ class MCPNotificationHub:
         self.max_global = max(1, int(max_global))
         self.max_per_session = max(1, int(max_per_session))
         self._lock = threading.Lock()
-        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None], str]] = []
+        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None], str, str]] = []
 
-    def subscribe(self, session_key: str) -> asyncio.Queue[str | None] | None:
+    def subscribe(self, session_key: str, *, family_id: str = "") -> asyncio.Queue[str | None] | None:
         loop = asyncio.get_running_loop()
         q: asyncio.Queue[str | None] = asyncio.Queue(maxsize=32)
-        evicted: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None], str]] = []
+        fid = str(family_id or "").strip()
+        evicted: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None], str, str]] = []
         with self._lock:
-            sess_indices = [idx for idx, (_, _, sk) in enumerate(self._subscribers) if sk == session_key]
+            sess_indices = [idx for idx, (_, _, sk, _) in enumerate(self._subscribers) if sk == session_key]
             excess_sess = len(sess_indices) - self.max_per_session + 1
             if excess_sess > 0:
                 to_drop = set(sess_indices[:excess_sess])
-                kept: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None], str]] = []
+                kept: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None], str, str]] = []
                 for idx, item in enumerate(self._subscribers):
                     if idx in to_drop:
                         evicted.append(item)
@@ -75,8 +76,8 @@ class MCPNotificationHub:
                 self._subscribers = kept
             while len(self._subscribers) >= self.max_global:
                 evicted.append(self._subscribers.pop(0))
-            self._subscribers.append((loop, q, session_key))
-        for ev_loop, ev_q, _ in evicted:
+            self._subscribers.append((loop, q, session_key, fid))
+        for ev_loop, ev_q, _, _ in evicted:
             if ev_loop.is_closed():
                 continue
             try:
@@ -116,7 +117,7 @@ class MCPNotificationHub:
         with self._lock:
             targets = list(self._subscribers)
         sent = 0
-        for loop, q, _ in targets:
+        for loop, q, _, _ in targets:
             if loop.is_closed():
                 continue
             try:
@@ -125,6 +126,48 @@ class MCPNotificationHub:
             except RuntimeError:
                 pass
         return sent
+
+    def notify_family_tools_changed(self, family_id: str) -> int:
+        fid = str(family_id or "").strip()
+        if not fid:
+            return 0
+        payload = json.dumps(
+            {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        with self._lock:
+            targets = [item for item in self._subscribers if item[3] == fid]
+        sent = 0
+        for loop, q, _, _ in targets:
+            if loop.is_closed():
+                continue
+            try:
+                loop.call_soon_threadsafe(self._enqueue, q, payload)
+                sent += 1
+            except RuntimeError:
+                pass
+        return sent
+
+    def close_family(self, family_id: str) -> int:
+        fid = str(family_id or "").strip()
+        if not fid:
+            return 0
+        with self._lock:
+            targets = [item for item in self._subscribers if item[3] == fid]
+            if targets:
+                target_ids = {id(item[1]) for item in targets}
+                self._subscribers = [item for item in self._subscribers if id(item[1]) not in target_ids]
+        closed = 0
+        for loop, q, _, _ in targets:
+            if loop.is_closed():
+                continue
+            try:
+                loop.call_soon_threadsafe(self._enqueue, q, None)
+                closed += 1
+            except RuntimeError:
+                pass
+        return closed
 
     def close_session(self, session_id: str, *, sid_only: bool = False) -> int:
         key = (session_id or "").strip()
@@ -145,7 +188,7 @@ class MCPNotificationHub:
                 target_ids = {id(item[1]) for item in targets}
                 self._subscribers = [item for item in self._subscribers if id(item[1]) not in target_ids]
         closed = 0
-        for loop, q, _ in targets:
+        for loop, q, _, _ in targets:
             if loop.is_closed():
                 continue
             try:
@@ -160,7 +203,7 @@ class MCPNotificationHub:
             targets = list(self._subscribers)
             self._subscribers.clear()
         closed = 0
-        for loop, q, _ in targets:
+        for loop, q, _, _ in targets:
             if loop.is_closed():
                 continue
             try:
@@ -220,18 +263,45 @@ def public_base_url(rt: MCPServerRuntime, request: Request) -> str:
     )
 
 
-def mcp_auth_challenge(rt: MCPServerRuntime, request: Request, err_resp: JSONResponse) -> JSONResponse:
+def _mcp_endpoint_path(request: Request) -> str:
+    raw = str(getattr(getattr(request, "state", None), "mcp_endpoint_path", "") or "").strip()
+    if raw in ("/mcp", "/mcp/ro"):
+        return raw
+    path = str(getattr(getattr(request, "url", None), "path", "") or "").rstrip("/")
+    return "/mcp/ro" if path == "/mcp/ro" else "/mcp"
+
+
+def _protected_resource_metadata_url(base: str, resource_path: str) -> str:
+    if resource_path == "/mcp/ro":
+        return f"{base}/.well-known/oauth-protected-resource/mcp/ro"
+    return f"{base}/.well-known/oauth-protected-resource"
+
+
+def mcp_auth_challenge(
+    rt: MCPServerRuntime,
+    request: Request,
+    err_resp: JSONResponse,
+    *,
+    resource_path: str | None = None,
+) -> JSONResponse:
     for k, v in _cors_headers(request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS").items():
         err_resp.headers[k] = v
     if err_resp.status_code == 401:
         base = public_base_url(rt, request)
+        rpath = resource_path or _mcp_endpoint_path(request)
+        meta_url = _protected_resource_metadata_url(base, rpath)
         err_resp.headers["WWW-Authenticate"] = (
-            f'Bearer realm="local-agent-gateway", resource_metadata="{base}/.well-known/oauth-protected-resource"'
+            f'Bearer realm="local-agent-gateway", resource_metadata="{meta_url}"'
         )
     return err_resp
 
 
-def audit_unauth_discovery(rt: MCPServerRuntime, request: Request) -> None:
+def audit_unauth_discovery(
+    rt: MCPServerRuntime,
+    request: Request,
+    *,
+    resource_path: str | None = None,
+) -> None:
     ip = rt.client_ip(request)
     now = time.monotonic()
     with rt._unauth_audit_lock:
@@ -245,15 +315,23 @@ def audit_unauth_discovery(rt: MCPServerRuntime, request: Request) -> None:
             if len(rt._unauth_audit_last) >= 256:
                 rt._unauth_audit_last.clear()
         rt._unauth_audit_last[ip] = now
-    rt.audit_event(ip, request.method, "/mcp", 401, {"reason": "unauth_discovery"})
+    rt.audit_event(ip, request.method, resource_path or _mcp_endpoint_path(request), 401, {"reason": "unauth_discovery"})
 
 
-def unauth_discovery_401(rt: MCPServerRuntime, request: Request, *, head_only: bool = False) -> Response:
-    audit_unauth_discovery(rt, request)
+def unauth_discovery_401(
+    rt: MCPServerRuntime,
+    request: Request,
+    *,
+    head_only: bool = False,
+    resource_path: str | None = None,
+) -> Response:
+    rpath = resource_path or _mcp_endpoint_path(request)
+    audit_unauth_discovery(rt, request, resource_path=rpath)
     base = public_base_url(rt, request)
+    meta_url = _protected_resource_metadata_url(base, rpath)
     hdrs = _cors_headers(request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")
     hdrs["WWW-Authenticate"] = (
-        f'Bearer realm="local-agent-gateway", resource_metadata="{base}/.well-known/oauth-protected-resource"'
+        f'Bearer realm="local-agent-gateway", resource_metadata="{meta_url}"'
     )
     hdrs["Cache-Control"] = "no-store"
     if head_only:
@@ -267,6 +345,39 @@ def unauth_discovery_401(rt: MCPServerRuntime, request: Request, *, head_only: b
         status_code=401,
         headers=hdrs,
     )
+
+
+def check_rfc8707_resource_binding(
+    rt: MCPServerRuntime,
+    request: Request,
+    *,
+    endpoint_path: str,
+) -> JSONResponse | None:
+    """Strictly reject valid /mcp/ro-bound tokens replayed against /mcp with HTTP 403 (never 401)."""
+    req_state = getattr(request, "state", None)
+    identity = getattr(req_state, "caller_identity", None) if req_state is not None else None
+    token_res = str(getattr(identity, "resource", "") or "").strip().rstrip("/").lower()
+    if token_res.endswith("/mcp/ro") and endpoint_path != "/mcp/ro":
+        ip = rt.client_ip(request)
+        rt.audit_event(
+            ip,
+            request.method,
+            endpoint_path,
+            403,
+            {"reason": "rfc8707_resource_mismatch", "token_resource": token_res, "endpoint": endpoint_path},
+        )
+        return _no_store_json(
+            {
+                "ok": False,
+                "code": "rfc8707_resource_mismatch",
+                "error": "Access token is scoped to /mcp/ro and cannot be replayed on /mcp",
+                "hint": "Connect to /mcp/ro or authorize a new OAuth grant against /mcp.",
+            },
+            status_code=403,
+            request=request,
+            allow_methods="POST, GET, HEAD, DELETE, OPTIONS",
+        )
+    return None
 
 
 def resolve_protocol_version_header(request: Request, negotiated: str | None = None) -> str:
@@ -300,7 +411,7 @@ def is_unauth_delete_rate_limited(rt: MCPServerRuntime, ip: str) -> bool:
         return False
 
 
-def audit_unauth_delete_noop(rt: MCPServerRuntime, ip: str) -> None:
+def audit_unauth_delete_noop(rt: MCPServerRuntime, ip: str, *, endpoint_path: str = "/mcp") -> None:
     now = time.monotonic()
     with rt._unauth_delete_audit_lock:
         last = rt._unauth_delete_audit_last.get(ip)
@@ -313,21 +424,25 @@ def audit_unauth_delete_noop(rt: MCPServerRuntime, ip: str) -> None:
             if len(rt._unauth_delete_audit_last) >= 256:
                 rt._unauth_delete_audit_last.clear()
         rt._unauth_delete_audit_last[ip] = now
-    rt.audit_event(ip, "DELETE", "/mcp", 204, {"unauth_teardown": True, "closed_streams": 0})
+    rt.audit_event(ip, "DELETE", endpoint_path, 204, {"unauth_teardown": True, "closed_streams": 0})
 
 
 async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
+    ep_path = _mcp_endpoint_path(request)
     # Unauthenticated discovery probes (missing Authorization header) return 401 + RFC 9728
     # WWW-Authenticate WITHOUT calling check_auth/record_auth_failure so clients never self-429.
     if not request.headers.get("authorization", "").strip():
-        return unauth_discovery_401(rt, request)
+        return unauth_discovery_401(rt, request, resource_path=ep_path)
     rt.attach_session_client_name(request)
     ok, err = await rt.run_check_auth(request)
     if not ok:
         assert err is not None
-        return mcp_auth_challenge(rt, request, err)
+        return mcp_auth_challenge(rt, request, err, resource_path=ep_path)
+    res_err = check_rfc8707_resource_binding(rt, request, endpoint_path=ep_path)
+    if res_err is not None:
+        return res_err
     if rt.capability_state().get("setup_required"):
-        rt.audit_event(rt.client_ip(request), "POST", "/mcp", 503, {"reason": "setup_required"})
+        rt.audit_event(rt.client_ip(request), "POST", ep_path, 503, {"reason": "setup_required"})
         return _no_store_json(
             {
                 "jsonrpc": "2.0",
@@ -350,7 +465,7 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         payload = json.loads(raw_body.decode("utf-8"))
     except Exception as exc:
         status = 413 if "exceeds" in str(exc).lower() else 400
-        rt.audit_event(ip, "POST", "/mcp", status, {"reason": "invalid_json_body"})
+        rt.audit_event(ip, "POST", ep_path, status, {"reason": "invalid_json_body"})
         return _no_store_json(
             {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}},
             status_code=status,
@@ -365,7 +480,7 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
 
     if isinstance(payload, list):
         if not payload or len(payload) > 20:
-            rt.audit_event(ip, "POST", "/mcp", 400, {"reason": "invalid_batch_size"})
+            rt.audit_event(ip, "POST", ep_path, 400, {"reason": "invalid_batch_size"})
             return _no_store_json(
                 {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Batch must contain 1..20 requests"}},
                 status_code=400,
@@ -385,7 +500,7 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
                     responses.append(resp_obj)
         except Exception as exc:
             log.exception("Unhandled error in MCP batch request")
-            rt.audit_event(ip, "POST", "/mcp", 500, {"batch": len(payload), "error": type(exc).__name__})
+            rt.audit_event(ip, "POST", ep_path, 500, {"batch": len(payload), "error": type(exc).__name__})
             return _no_store_json(
                 {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": f"Internal MCP error: {type(exc).__name__}"}},
                 status_code=500,
@@ -396,7 +511,7 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
             out_headers["Mcp-Session-Id"] = existing_sid
         out_headers["MCP-Protocol-Version"] = resolve_protocol_version_header(request, neg_ver_batch)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        rt.audit_event(ip, "POST", "/mcp", 202 if not responses else 200, {"batch": len(payload), "elapsed_ms": elapsed_ms})
+        rt.audit_event(ip, "POST", ep_path, 202 if not responses else 200, {"batch": len(payload), "elapsed_ms": elapsed_ms})
         if not responses:
             return Response(status_code=202, headers=out_headers)
         return JSONResponse(responses, status_code=200, headers=out_headers)
@@ -477,7 +592,7 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
                     return
                 except Exception as exc:
                     log.exception("Unhandled error in streaming MCP request method=%s", method_name)
-                    rt.audit_event(ip, "POST", "/mcp", 500, {"method": str(method_name)[:64], "stream": True, "error": type(exc).__name__})
+                    rt.audit_event(ip, "POST", ep_path, 500, {"method": str(method_name)[:64], "stream": True, "error": type(exc).__name__})
                     err_frame = {
                         "jsonrpc": "2.0",
                         "id": payload.get("id"),
@@ -490,7 +605,7 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
                 rt.audit_event(
                     ip,
                     "POST",
-                    "/mcp",
+                    ep_path,
                     200,
                     {"method": str(method_name)[:64], "tool": tool_label, "stream": True, "progress_ticks": step, "elapsed_ms": elapsed_ms_s},
                 )
@@ -515,7 +630,7 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         resp_obj, new_sid, neg_ver = await handle_jsonrpc_message(rt, request, payload)
     except Exception as exc:
         log.exception("Unhandled error in MCP request method=%s", method_name)
-        rt.audit_event(ip, "POST", "/mcp", 500, {"method": str(method_name)[:64], "error": type(exc).__name__})
+        rt.audit_event(ip, "POST", ep_path, 500, {"method": str(method_name)[:64], "error": type(exc).__name__})
         req_id = payload.get("id") if isinstance(payload, dict) else None
         return _no_store_json(
             {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": f"Internal MCP error: {type(exc).__name__}"}},
@@ -530,20 +645,24 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
     out_headers["MCP-Protocol-Version"] = resolve_protocol_version_header(request, neg_ver)
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
-    rt.audit_event(ip, "POST", "/mcp", 202 if resp_obj is None else 200, {"method": str(method_name)[:64], "elapsed_ms": elapsed_ms})
+    rt.audit_event(ip, "POST", ep_path, 202 if resp_obj is None else 200, {"method": str(method_name)[:64], "elapsed_ms": elapsed_ms})
     if resp_obj is None:
         return Response(status_code=202, headers=out_headers)
     return JSONResponse(resp_obj, status_code=200, headers=out_headers)
 
 
 async def handle_mcp_get(rt: MCPServerRuntime, request: Request) -> Response:
+    ep_path = _mcp_endpoint_path(request)
     if not request.headers.get("authorization", "").strip():
-        return unauth_discovery_401(rt, request, head_only=(request.method == "HEAD"))
+        return unauth_discovery_401(rt, request, head_only=(request.method == "HEAD"), resource_path=ep_path)
     rt.attach_session_client_name(request)
     ok, err = await rt.run_check_auth(request)
     if not ok:
         assert err is not None
-        return mcp_auth_challenge(rt, request, err)
+        return mcp_auth_challenge(rt, request, err, resource_path=ep_path)
+    res_err = check_rfc8707_resource_binding(rt, request, endpoint_path=ep_path)
+    if res_err is not None:
+        return res_err
 
     cors = _cors_headers(request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")
     if request.method == "HEAD":
@@ -554,7 +673,7 @@ async def handle_mcp_get(rt: MCPServerRuntime, request: Request) -> Response:
 
     accept = (request.headers.get("accept") or "").lower()
     if accept and "text/event-stream" not in accept and "*/*" not in accept:
-        rt.audit_event(rt.client_ip(request), "GET", "/mcp", 405, {"reason": "accept_not_sse"})
+        rt.audit_event(rt.client_ip(request), "GET", ep_path, 405, {"reason": "accept_not_sse"})
         hdrs = dict(cors)
         hdrs["Allow"] = "POST, GET, HEAD, DELETE, OPTIONS"
         hdrs["Cache-Control"] = "no-store"
@@ -564,11 +683,12 @@ async def handle_mcp_get(rt: MCPServerRuntime, request: Request) -> Response:
     raw_sid = request.headers.get("mcp-session-id", "").strip()
     existing_sid = raw_sid if _SAFE_SESSION_ID_RE.match(raw_sid) else ""
     session_key = f"sid:{existing_sid}" if existing_sid else f"ip:{ip}"
+    family_id = str(getattr(getattr(getattr(request, "state", None), "caller_identity", None), "family_id", "") or "").strip()
 
     notify_hub = rt.notify_hub
-    queue = notify_hub.subscribe(session_key)
+    queue = notify_hub.subscribe(session_key, family_id=family_id)
     if queue is None:
-        rt.audit_event(ip, "GET", "/mcp", 429, {"reason": "sse_stream_cap_reached"})
+        rt.audit_event(ip, "GET", ep_path, 429, {"reason": "sse_stream_cap_reached"})
         return _no_store_json(
             {"ok": False, "error": "Too many concurrent MCP SSE streams"},
             status_code=429,
@@ -644,7 +764,7 @@ async def handle_mcp_get(rt: MCPServerRuntime, request: Request) -> Response:
         finally:
             notify_hub.unsubscribe(queue)
 
-    rt.audit_event(ip, "GET", "/mcp", 200, {"stream": "sse"})
+    rt.audit_event(ip, "GET", ep_path, 200, {"stream": "sse"})
     return _ManagedSSEResponse(
         _sse_stream(),
         media_type="text/event-stream",
@@ -654,10 +774,11 @@ async def handle_mcp_get(rt: MCPServerRuntime, request: Request) -> Response:
 
 
 async def handle_mcp_delete(rt: MCPServerRuntime, request: Request) -> Response:
+    ep_path = _mcp_endpoint_path(request)
     if not request.headers.get("authorization", "").strip():
         raw_sid = request.headers.get("mcp-session-id", "").strip()
         if not _SERVER_ISSUED_SESSION_ID_RE.match(raw_sid):
-            return unauth_discovery_401(rt, request)
+            return unauth_discovery_401(rt, request, resource_path=ep_path)
         ip = rt.client_ip(request)
         if rt.is_ip_rate_limited(ip) or is_unauth_delete_rate_limited(rt, ip):
             return _no_store_json(
@@ -672,9 +793,9 @@ async def handle_mcp_delete(rt: MCPServerRuntime, request: Request) -> Response:
             rt.forget_session_by_id(raw_sid)
             closed = rt.notify_hub.close_session(f"sid:{raw_sid}", sid_only=True)
         if closed > 0:
-            rt.audit_event(ip, "DELETE", "/mcp", 204, {"unauth_teardown": True, "closed_streams": closed})
+            rt.audit_event(ip, "DELETE", ep_path, 204, {"unauth_teardown": True, "closed_streams": closed})
         else:
-            audit_unauth_delete_noop(rt, ip)
+            audit_unauth_delete_noop(rt, ip, endpoint_path=ep_path)
         hdrs = _cors_headers(request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")
         hdrs["Cache-Control"] = "no-store"
         return Response(status_code=204, headers=hdrs)
@@ -682,12 +803,15 @@ async def handle_mcp_delete(rt: MCPServerRuntime, request: Request) -> Response:
     ok, err = await rt.run_check_auth(request)
     if not ok:
         assert err is not None
-        return mcp_auth_challenge(rt, request, err)
+        return mcp_auth_challenge(rt, request, err, resource_path=ep_path)
+    res_err = check_rfc8707_resource_binding(rt, request, endpoint_path=ep_path)
+    if res_err is not None:
+        return res_err
     raw_sid = request.headers.get("mcp-session-id", "").strip()
     existing_sid = raw_sid if _SAFE_SESSION_ID_RE.match(raw_sid) else ""
     if existing_sid:
         rt.forget_session_by_id(existing_sid)
         rt.consume_issued_session(existing_sid)
     closed = rt.notify_hub.close_session(existing_sid) if existing_sid else 0
-    rt.audit_event(rt.client_ip(request), "DELETE", "/mcp", 200, {"session_id": existing_sid, "closed_streams": closed})
+    rt.audit_event(rt.client_ip(request), "DELETE", ep_path, 200, {"session_id": existing_sid, "closed_streams": closed})
     return _no_store_json({"ok": True, "closed_streams": closed}, request=request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")

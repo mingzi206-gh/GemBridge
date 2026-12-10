@@ -25,16 +25,16 @@ from ..file_ops import _collect_write_advisories, _safe_create_checkpoint
 from ..security import (
     BodyTooLargeError,
     _check_auth_async,
-    _check_write_allowed,
     _client_ip,
     _error_json,
     _read_json_body,
     audit_event,
     get_caller_identity,
+    resolve_effective_profile,
     resolve_workspace_path,
     resolve_workspace_path_with_root,
 )
-from ._common import _NoRedirectLocal, _record_auto_activity
+from ._common import _NoRedirectLocal, _record_auto_activity, require_write_access
 
 
 async def handle_local_http(ctx: GatewayContext, request: Request) -> JSONResponse:
@@ -94,7 +94,7 @@ async def handle_local_http(ctx: GatewayContext, request: Request) -> JSONRespon
         if method not in allowed_methods:
             return _error_json(ctx, 400, f"Unsupported method '{method}' (allowed: {', '.join(allowed_methods)})")
         if method not in ("GET", "HEAD"):
-            w_err = _check_write_allowed(ctx, ip, "POST", "/v1/net/local_http")
+            w_err = require_write_access(ctx, request, endpoint="/v1/net/local_http")
             if w_err is not None:
                 return w_err
 
@@ -285,9 +285,10 @@ async def handle_office_write(ctx: GatewayContext, request: Request) -> JSONResp
         assert err is not None
         return err
     ip = _client_ip(ctx, request)
-    w_err = _check_write_allowed(ctx, ip, "POST", "/v1/office/write")
+    w_err = require_write_access(ctx, request, endpoint="/v1/office/write")
     if w_err is not None:
         return w_err
+    eff_profile = resolve_effective_profile(ctx, request)
     caller = get_caller_identity(request)
     try:
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
@@ -305,7 +306,9 @@ async def handle_office_write(ctx: GatewayContext, request: Request) -> JSONResp
                     hint=office_ops.office_install_hint(),
                 )
             return _error_json(ctx, 400, "'path' must target an Office document (.xlsx or .docx)")
-        resolved, rel = resolve_workspace_path(ctx, raw_path, for_write=True, must_exist=False, reject_links=True)
+        resolved, rel = resolve_workspace_path(
+            ctx, raw_path, for_write=True, must_exist=False, reject_links=True, effective_profile=eff_profile
+        )
         ext = office_ops.validate_office_extension(resolved.suffix, for_write=True)
         office_ops.ensure_format_dependency(ext)
 
@@ -316,7 +319,9 @@ async def handle_office_write(ctx: GatewayContext, request: Request) -> JSONResp
                     rel,
                     body,
                     redact_fn=ctx.redact,
-                    checkpoint_fn=lambda: _safe_create_checkpoint(ctx, "office_write", [(resolved, rel)]),
+                    checkpoint_fn=lambda: _safe_create_checkpoint(
+                        ctx, "office_write", [(resolved, rel)], effective_profile=eff_profile
+                    ),
                 )
             advisories_local = _collect_write_advisories(ctx, [rel], [resolved], caller)
             return res_local, advisories_local
@@ -370,7 +375,7 @@ async def handle_desktop_handoff(ctx: GatewayContext, request: Request) -> JSONR
         assert err is not None
         return err
     ip = _client_ip(ctx, request)
-    w_err = _check_write_allowed(ctx, ip, "POST", "/v1/desktop/handoff")
+    w_err = require_write_access(ctx, request, endpoint="/v1/desktop/handoff")
     if w_err is not None:
         return w_err
 

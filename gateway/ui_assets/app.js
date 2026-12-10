@@ -23,7 +23,7 @@ const openAuditKeys = new Set();
 const openMemIds = new Set();
 const procDrafts = new Map();
 
-let pairingState = { code: "", alias: "", expiresAtMs: 0, timer: null };
+let pairingState = { code: "", alias: "", maxProfile: "inherit", expiresAtMs: 0, timer: null };
 let hubPresets = null;
 let hubPresetsLoading = false;
 let hubPresetsError = "";
@@ -300,6 +300,19 @@ function applyStaticLabels() {
   setText("btn-copy-pair", L.pairCopyBtn);
   const pairAliasIn = document.getElementById("pairing-alias-input");
   if (pairAliasIn) pairAliasIn.placeholder = L.pairAliasPh;
+  const pairProfSel = document.getElementById("pairing-profile-select");
+  if (pairProfSel) {
+    pairProfSel.setAttribute("aria-label", L.pairProfileAria);
+    const profLabels = {
+      inherit: L.grantProfileInherit,
+      readonly: L.grantProfileReadonly,
+      standard: L.grantProfileStandard,
+      power: L.grantProfilePower
+    };
+    Array.from(pairProfSel.options).forEach(opt => {
+      if (profLabels[opt.value]) opt.textContent = profLabels[opt.value];
+    });
+  }
   renderPairingState();
   setText("guide-summary", L.guideSummary);
   document.getElementById("guide-steps").innerHTML = L.guideSteps.map(s => "<li>" + esc(s) + "</li>").join("");
@@ -745,6 +758,15 @@ function stopPairingTimer() {
   }
 }
 
+function grantProfileLabel(profile) {
+  const L = tr();
+  const key = String(profile || "inherit").trim().toLowerCase();
+  if (key === "readonly") return L.grantProfileReadonly;
+  if (key === "standard") return L.grantProfileStandard;
+  if (key === "power") return L.grantProfilePower;
+  return L.grantProfileInherit;
+}
+
 function renderPairingState() {
   const L = tr();
   const idleEl = document.getElementById("pairing-idle");
@@ -752,6 +774,7 @@ function renderPairingState() {
   const codeEl = document.getElementById("pairing-code-val");
   const cdEl = document.getElementById("pairing-countdown");
   const aliasTagEl = document.getElementById("pairing-alias-tag");
+  const profileTagEl = document.getElementById("pairing-profile-tag");
   const copyBtn = document.getElementById("btn-copy-pair");
   const genBtn = document.getElementById("btn-gen-pair");
   if (!idleEl || !activeEl || !codeEl || !cdEl || !copyBtn || !genBtn) return;
@@ -761,6 +784,10 @@ function renderPairingState() {
     activeEl.hidden = true;
     copyBtn.hidden = true;
     if (aliasTagEl) aliasTagEl.hidden = true;
+    if (profileTagEl) {
+      profileTagEl.hidden = true;
+      profileTagEl.style.display = "none";
+    }
     genBtn.textContent = L.pairGenBtn;
     return;
   }
@@ -772,6 +799,12 @@ function renderPairingState() {
   if (aliasTagEl) {
     aliasTagEl.hidden = !pairingState.alias;
     aliasTagEl.textContent = pairingState.alias ? ("@" + pairingState.alias) : "";
+  }
+  if (profileTagEl) {
+    const showProf = !!pairingState.maxProfile && pairingState.maxProfile !== "inherit";
+    profileTagEl.hidden = !showProf;
+    profileTagEl.style.display = showProf ? "" : "none";
+    profileTagEl.textContent = showProf ? grantProfileLabel(pairingState.maxProfile) : "";
   }
 
   const remSec = Math.max(0, Math.ceil((pairingState.expiresAtMs - Date.now()) / 1000));
@@ -795,7 +828,10 @@ async function generatePairingCode(btnEl) {
   try {
     const aliasInput = document.getElementById("pairing-alias-input");
     const rawAlias = aliasInput ? aliasInput.value.trim() : "";
-    const payload = rawAlias ? { alias: rawAlias } : {};
+    const profileSel = document.getElementById("pairing-profile-select");
+    const maxProfile = (profileSel && profileSel.value) ? profileSel.value : "inherit";
+    const payload = { max_profile: maxProfile };
+    if (rawAlias) payload.alias = rawAlias;
     const res = await apiPost("/_local/api/oauth/pairing-code", payload);
     const code = String(res.code || "").trim();
     if (!code) throw new Error("Missing pairing code in response");
@@ -807,6 +843,7 @@ async function generatePairingCode(btnEl) {
     stopPairingTimer();
     pairingState.code = code;
     pairingState.alias = String(res.alias || rawAlias || "").trim();
+    pairingState.maxProfile = String(res.max_profile || maxProfile || "inherit").trim().toLowerCase();
     pairingState.expiresAtMs = expMs;
     renderPairingState();
     pairingState.timer = setInterval(renderPairingState, 500);
@@ -936,8 +973,9 @@ function humanizeAuditEvent(a) {
   if (p === "/_local/api/config") return zh ? "热更新网关配置" : "Updated live gateway config";
   if (p === "/_local/api/runtime-url") return zh ? "同步运行期隧道地址" : "Synced runtime tunnel URL";
   if (p === "/_local/api/token") return zh ? "本机复制访问令牌" : "Copied access token locally";
-  if (p === "/_local/api/oauth/pairing-code") return zh ? "生成 2 分钟配对码" : "Generated 2-min pairing code";
+  if (p === "/_local/api/oauth/pairing-code") return (zh ? "生成 2 分钟配对码" : "Generated 2-min pairing code") + (det.max_profile && det.max_profile !== "inherit" ? (" (" + det.max_profile + ")") : "");
   if (p.startsWith("/_local/api/oauth/grants/") && p.endsWith("/alias")) return zh ? "更新客户端别名" : "Updated OAuth grant alias";
+  if (p.startsWith("/_local/api/oauth/grants/") && p.endsWith("/profile")) return (zh ? "更新客户端权限上限" : "Updated OAuth grant profile") + (det.max_profile ? (" (" + det.max_profile + ")") : "");
   if (p.startsWith("/_local/api/oauth/grants/") && p.endsWith("/revoke")) return zh ? "吊销单个客户端授权" : "Revoked OAuth grant";
   if (p === "/_local/api/oauth/revoke") return (zh ? "吊销全部 OAuth 令牌" : "Revoked all OAuth tokens") + (det.revoked_tokens !== undefined ? (" (" + det.revoked_tokens + ")") : "");
   if (p.startsWith("/_local/api/memory")) return (zh ? "管理本地记忆" : "Manage local memory") + suffix;
@@ -1063,6 +1101,8 @@ function renderOverview(d) {
           const shortId = idBase.length > 18 ? (idBase.slice(0, 10) + "..." + idBase.slice(-4)) : idBase;
           const subParts = [rhost, shortId].filter(Boolean).join(" · ");
           const labelForConfirm = alias || cname || shortId || "client";
+          const rawProf = String(g.max_profile || "inherit").trim().toLowerCase();
+          const gProf = ["inherit", "readonly", "standard", "power"].includes(rawProf) ? rawProf : "readonly";
           return '<tr>' +
             '<td>' +
               '<div class="oauth-client-line">' +
@@ -1077,6 +1117,12 @@ function renderOverview(d) {
             '<td data-label="' + esc(L.thActions) + '">' +
               (fid
                 ? '<div class="oauth-acts">' +
+                    '<select class="select mem-select" data-action="grant-profile" data-family-id="' + esc(fid) + '" data-prev-profile="' + esc(gProf) + '" aria-label="' + esc(L.grantProfileAria) + '" style="width:auto;min-width:96px;padding:2px 6px;font-size:0.76rem">' +
+                      '<option value="inherit"' + (gProf === "inherit" ? ' selected' : '') + '>' + esc(L.grantProfileInherit) + '</option>' +
+                      '<option value="readonly"' + (gProf === "readonly" ? ' selected' : '') + '>' + esc(L.grantProfileReadonly) + '</option>' +
+                      '<option value="standard"' + (gProf === "standard" ? ' selected' : '') + '>' + esc(L.grantProfileStandard) + '</option>' +
+                      '<option value="power"' + (gProf === "power" ? ' selected' : '') + '>' + esc(L.grantProfilePower) + '</option>' +
+                    '</select>' +
                     '<button type="button" class="btn btn-xs" data-action="grant-alias" data-family-id="' + esc(fid) + '" data-alias="' + esc(alias) + '" data-client-name="' + esc(cname) + '">' + esc(L.grantAliasBtn) + '</button>' +
                     '<button type="button" class="btn btn-danger btn-xs" data-action="grant-revoke" data-family-id="' + esc(fid) + '" data-label="' + esc(labelForConfirm) + '">' + esc(L.grantRevokeBtn) + '</button>' +
                   '</div>'
@@ -3580,6 +3626,35 @@ if (collabForm) {
     });
   }
 }
+
+document.addEventListener("change", async (ev) => {
+  const sel = ev.target && ev.target.closest ? ev.target.closest('select[data-action="grant-profile"]') : null;
+  if (!sel) return;
+  const fid = sel.dataset.familyId || "";
+  const nextProfile = sel.value || "inherit";
+  const prevProfile = sel.dataset.prevProfile || "inherit";
+  if (!fid || nextProfile === prevProfile) return;
+  const L = tr();
+  sel.disabled = true;
+  try {
+    const res = await apiPost("/_local/api/oauth/grants/" + encodeURIComponent(fid) + "/profile", { max_profile: nextProfile });
+    const applied = String(res.max_profile || nextProfile).trim().toLowerCase();
+    sel.dataset.prevProfile = applied;
+    showToast(L.toastGrantProfileSaved(grantProfileLabel(applied)));
+    if (latestData && Array.isArray(res.oauth_grants)) {
+      latestData.oauth_grants = res.oauth_grants;
+      lastSig.oauth = "";
+      renderOverview(latestData);
+    } else {
+      refresh(false);
+    }
+  } catch (e) {
+    sel.value = prevProfile;
+    showToast(L.toastErr(e.message));
+  } finally {
+    sel.disabled = false;
+  }
+});
 
 document.addEventListener("input", (ev) => {
   const inp = ev.target.closest("[data-proc-input]");

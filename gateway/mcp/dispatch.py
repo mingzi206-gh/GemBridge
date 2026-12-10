@@ -12,8 +12,10 @@ from starlette.requests import Request
 
 from .. import __version__ as _PKG_VERSION
 from .. import office_ops
+from ..oauth_server import PROFILE_RANK, compute_effective_profile
 from .instructions import build_initialize_instructions
 from .schemas import (
+    TOOL_REGISTRY,
     _TOOL_TO_OPTIONAL_TOOLSET,
     _compact_json,
     build_effective_tool_defs,
@@ -96,6 +98,12 @@ async def dispatch_internal(
         caller_ident = getattr(orig_state, "caller_identity", None)
         if caller_ident is not None:
             sub_req.state.caller_identity = caller_ident
+        ep_cap = getattr(orig_state, "endpoint_profile_cap", None)
+        if ep_cap is not None:
+            sub_req.state.endpoint_profile_cap = ep_cap
+        ep_path = getattr(orig_state, "mcp_endpoint_path", None)
+        if ep_path is not None:
+            sub_req.state.mcp_endpoint_path = ep_path
     resp = await rt.handlers[handler_key](sub_req)
     raw = bytes(resp.body)
     try:
@@ -177,6 +185,123 @@ def emit_tool_metrics(
         pass
 
 
+def resolve_mcp_effective_profile(
+    rt: MCPServerRuntime,
+    request: Request | None,
+    state: dict[str, Any],
+) -> str:
+    """Compute caller-effective profile for an MCP request via min(global, grant, endpoint, resource)."""
+    _ = rt
+    raw_gp = state.get("security_profile")
+    if isinstance(raw_gp, str) and raw_gp.strip().lower() in PROFILE_RANK:
+        global_profile = raw_gp.strip().lower()
+    elif bool(state.get("read_only")):
+        global_profile = "readonly"
+    elif bool(state.get("allow_shell")):
+        global_profile = "power"
+    else:
+        global_profile = "standard"
+
+    req_state = getattr(request, "state", None) if request is not None else None
+    identity = getattr(req_state, "caller_identity", None) if req_state is not None else None
+    grant_max = getattr(identity, "max_profile", "inherit") if identity is not None else "inherit"
+    token_res = getattr(identity, "resource", "") if identity is not None else ""
+    raw_ep = getattr(req_state, "endpoint_profile_cap", "power") if req_state is not None else "power"
+    endpoint_cap = str(raw_ep or "power")
+    return compute_effective_profile(global_profile, grant_max, endpoint_cap, token_res)
+
+
+def authorize_capability(
+    rt: MCPServerRuntime,
+    request: Request,
+    name: str,
+    arguments: Any,
+    eff_profile: str,
+    writes_paused: bool,
+) -> tuple[bool, int, str]:
+    """Central fail-closed capability gate for all native and bridged MCP tool calls."""
+    _ = request
+    spec = TOOL_REGISTRY.get(name)
+    if spec is not None:
+        if spec.access == "read":
+            return True, 200, ""
+        if spec.access == "write":
+            if eff_profile == "readonly":
+                return False, 403, f"Tool '{name}' is blocked in read-only mode (effective_profile=readonly)"
+            if spec.requires_shell and eff_profile != "power":
+                return False, 403, f"Tool '{name}' requires Power mode (effective_profile={eff_profile})"
+            if (
+                name == "job_submit"
+                and eff_profile != "power"
+                and isinstance(arguments, dict)
+                and str(arguments.get("tool") or "").strip().lower() == "shell"
+            ):
+                return False, 403, f"job_submit(tool='shell') requires Power mode (effective_profile={eff_profile})"
+            if writes_paused:
+                return False, 423, f"Writes are currently paused from the local console (/ui); tool '{name}' blocked"
+            return True, 200, ""
+        # spec.access == "mixed"
+        is_ro_call = (
+            bool(spec.readonly_validator(arguments))
+            if (spec.readonly_validator is not None and isinstance(arguments, dict))
+            else False
+        )
+        if not is_ro_call:
+            if eff_profile == "readonly":
+                return (
+                    False,
+                    403,
+                    f"Non-readonly call to '{name}' is blocked in read-only mode (effective_profile=readonly)",
+                )
+            if (
+                name == "exec_tool"
+                and eff_profile != "power"
+                and isinstance(arguments, dict)
+                and str(arguments.get("tool") or "").strip().lower() == "shell"
+            ):
+                return False, 403, f"exec_tool(tool='shell') requires Power mode (effective_profile={eff_profile})"
+            if writes_paused:
+                return False, 423, f"Writes are currently paused from the local console (/ui); mutating '{name}' blocked"
+        return True, 200, ""
+
+    if rt.mcp_hub is not None:
+        is_ro_fn = getattr(rt.mcp_hub, "is_bridged_tool_readonly", None)
+        is_hub_candidate = name in ("mcp_hub_search", "mcp_hub_call") or "__" in name
+        if not is_hub_candidate:
+            list_fn = getattr(rt.mcp_hub, "list_exposed_tools", None)
+            if callable(list_fn):
+                try:
+                    exposed = list_fn(read_only=False)
+                    if isinstance(exposed, list) and any(
+                        isinstance(t, dict) and t.get("name") == name for t in exposed
+                    ):
+                        is_hub_candidate = True
+                except Exception:
+                    pass
+            elif callable(is_ro_fn):
+                is_hub_candidate = True
+        if is_hub_candidate:
+            is_ro_bridged = (
+                bool(is_ro_fn(name, arguments if isinstance(arguments, dict) else None))
+                if callable(is_ro_fn)
+                else False
+            )
+            if not is_ro_bridged:
+                if eff_profile == "readonly":
+                    return (
+                        False,
+                        403,
+                        f"Bridged MCP tool '{name}' is not confirmed read-only (blocked in read-only mode)",
+                    )
+                if writes_paused:
+                    return (
+                        False,
+                        423,
+                        f"Writes are currently paused from the local console (/ui); bridged MCP tool '{name}' blocked",
+                    )
+    return True, 200, ""
+
+
 async def call_mcp_tool(
     rt: MCPServerRuntime,
     orig_request: Request,
@@ -185,12 +310,40 @@ async def call_mcp_tool(
 ) -> dict[str, Any]:
     handlers = rt.handlers
     state = rt.capability_state()
-    eff_ro = bool(state["read_only"])
-    eff_shell = bool(state["allow_shell"]) and not eff_ro
-    eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
+    eff_profile = resolve_mcp_effective_profile(rt, orig_request, state)
+    eff_ro = eff_profile == "readonly"
+    eff_shell = (eff_profile == "power") and bool(state["allow_shell"])
+    eff_desktop = (not eff_ro) and bool(state.get("allow_desktop_handoff", False))
     eff_paused = bool(state["writes_paused"])
     eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
     eff_disabled_toolsets = normalize_disabled_toolsets(state.get("disabled_toolsets"))
+
+    allowed, deny_status, deny_reason = authorize_capability(
+        rt, orig_request, name, arguments, eff_profile, eff_paused
+    )
+    if not allowed:
+        ep_path = str(getattr(getattr(orig_request, "state", None), "mcp_endpoint_path", "/mcp") or "/mcp")
+        rt.audit_event(
+            rt.client_ip(orig_request),
+            "POST",
+            ep_path,
+            deny_status,
+            {
+                "tool": name,
+                "reason": "writes_paused_ui" if deny_status == 423 else "capability_denied",
+                "effective_profile": eff_profile,
+            },
+        )
+        return tool_err(
+            {
+                "ok": False,
+                "status": deny_status,
+                "code": "writes_paused" if deny_status == 423 else "capability_denied",
+                "error": f"{deny_status}: {deny_reason}",
+                "effective_profile": eff_profile,
+            }
+        )
+
     opt_ts = _TOOL_TO_OPTIONAL_TOOLSET.get(name)
     if opt_ts and opt_ts != "memory" and opt_ts in eff_disabled_toolsets:
         return tool_err(
@@ -724,17 +877,22 @@ async def handle_jsonrpc_message(
         rt.remember_issued_session(session_id)
         rt.remember_session_client_name(orig_request, session_id, params)
         st = rt.runtime_state()
+        eff_profile = resolve_mcp_effective_profile(rt, orig_request, st)
+        ep_path = str(getattr(getattr(orig_request, "state", None), "mcp_endpoint_path", "/mcp") or "/mcp")
         result = {
             "protocolVersion": neg_ver,
             "capabilities": {"tools": {"listChanged": True}},
             "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
-            "instructions": build_initialize_instructions(rt, st),
+            "instructions": build_initialize_instructions(
+                rt, st, effective_profile=eff_profile, endpoint_path=ep_path
+            ),
         }
         return ({"jsonrpc": "2.0", "id": req_id, "result": result} if has_id else None), session_id, neg_ver
 
     if method == "tools/list":
         st = rt.capability_state()
-        eff_defs = build_effective_tool_defs(rt, st)
+        eff_profile = resolve_mcp_effective_profile(rt, orig_request, st)
+        eff_defs = build_effective_tool_defs(rt, st, effective_profile=eff_profile)
         return ({"jsonrpc": "2.0", "id": req_id, "result": {"tools": eff_defs}} if has_id else None), None, None
 
     if method == "tools/call":

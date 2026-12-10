@@ -29,14 +29,19 @@ from ..file_ops import (
 from ..security import (
     BodyTooLargeError,
     _check_auth_async,
-    _check_write_allowed,
     _client_ip,
     _error_json,
     _read_json_body,
     audit_event,
     get_caller_identity,
+    resolve_effective_profile,
 )
-from ._common import _call_find_rg_exec, _call_list_extra_allowed_tools, _parse_bool_flag
+from ._common import (
+    _call_find_rg_exec,
+    _call_list_extra_allowed_tools,
+    _parse_bool_flag,
+    require_write_access,
+)
 
 
 def _check_builtin_memory_enabled(ctx: GatewayContext) -> JSONResponse | None:
@@ -73,11 +78,13 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         assert err is not None
         return err
     snap = ctx.runtime.snapshot()
-    eff_ro = bool(snap["read_only"])
-    eff_shell = bool(snap["allow_shell"]) and not eff_ro
+    eff_profile = resolve_effective_profile(ctx, request)
+    eff_ro = eff_profile == "readonly"
+    eff_shell = (eff_profile == "power") and bool(snap["allow_shell"])
     eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
     eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
     eff_builtin_memory = bool(snap.get("builtin_memory_enabled", True))
+    eff_disabled_toolsets = tuple(snap.get("disabled_toolsets") or ())
     active_search_engine = "python" if (ctx.search_engine_pref == "python" or not _call_find_rg_exec(ctx)) else "rg"
     endpoints: dict[str, str] = {
         "GET /health": "Minimal liveness check (unauthenticated when Authorization header is omitted; audited & throttled when present)",
@@ -144,6 +151,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
             read_only=eff_ro,
             allow_desktop_handoff=eff_desktop,
             builtin_memory=eff_builtin_memory,
+            disabled_toolsets=eff_disabled_toolsets,
         )
     except TypeError:
         mcp_tool_names = mcp_server.list_effective_tool_names(allow_shell=eff_shell, read_only=eff_ro)
@@ -169,7 +177,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         "version": mcp_server.MCP_SERVER_VERSION,
         "os": sys.platform,
         "shell_dialect": _get_shell_dialect(ctx),
-        "security_profile": snap["security_profile"],
+        "security_profile": eff_profile,
         "workspace_root": str(snap["workspace_root"]),
         "extra_roots": {m["alias"]: str(m["path"]) for m in snap["extra_mounts"]},
         "extra_mounts": [{"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]} for m in snap["extra_mounts"]],
@@ -182,10 +190,13 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         "allow_clipboard_read": eff_clip_read,
         "builtin_memory_enabled": eff_builtin_memory,
         "mcp_endpoint": "/mcp",
+        "mcp_ro_endpoint": "/mcp/ro",
+        "mcp_endpoints": ["/mcp", "/mcp/ro"],
         "oauth_metadata": "/.well-known/oauth-protected-resource",
+        "oauth_ro_metadata": "/.well-known/oauth-protected-resource/mcp/ro",
         "mcp_tools": mcp_tool_names + bridged_names,
         "allowed_tools": allowed_tools,
-        "git_allowed_subcommands": sorted(_active_git_allowed_subcommands(ctx)),
+        "git_allowed_subcommands": sorted(_active_git_allowed_subcommands(ctx, effective_profile=eff_profile)),
         "npm_bun_allowed_scripts": sorted(NPM_BUN_ALLOWED_SCRIPTS),
         "limits": {
             "max_request_body_bytes": ctx.max_request_body_bytes,
@@ -402,7 +413,7 @@ async def handle_memory_save(ctx: GatewayContext, request: Request) -> JSONRespo
     if bm_err is not None:
         return bm_err
     ip = _client_ip(ctx, request)
-    w_err = _check_write_allowed(ctx, ip, "POST", "/v1/memory")
+    w_err = require_write_access(ctx, request, endpoint="/v1/memory")
     if w_err is not None:
         return w_err
     caller = get_caller_identity(request)
@@ -471,7 +482,7 @@ async def handle_memory_delete(ctx: GatewayContext, request: Request) -> JSONRes
         return bm_err
     ip = _client_ip(ctx, request)
     mem_id = (request.path_params.get("mem_id") or "").strip()
-    w_err = _check_write_allowed(ctx, ip, "DELETE", f"/v1/memory/{mem_id}")
+    w_err = require_write_access(ctx, request, endpoint=f"/v1/memory/{mem_id}")
     if w_err is not None:
         return w_err
     caller = get_caller_identity(request)
@@ -578,7 +589,7 @@ async def handle_collab_posts_create(ctx: GatewayContext, request: Request) -> J
         assert err is not None
         return err
     ip = _client_ip(ctx, request)
-    w_err = _check_write_allowed(ctx, ip, "POST", "/v1/collab/posts")
+    w_err = require_write_access(ctx, request, endpoint="/v1/collab/posts")
     if w_err is not None:
         return w_err
     caller = get_caller_identity(request)
@@ -718,7 +729,7 @@ async def handle_collab_leases_claim(ctx: GatewayContext, request: Request) -> J
         assert err is not None
         return err
     ip = _client_ip(ctx, request)
-    w_err = _check_write_allowed(ctx, ip, "POST", "/v1/collab/leases")
+    w_err = require_write_access(ctx, request, endpoint="/v1/collab/leases")
     if w_err is not None:
         return w_err
     caller = get_caller_identity(request)
@@ -770,7 +781,7 @@ async def handle_collab_leases_release(ctx: GatewayContext, request: Request) ->
         assert err is not None
         return err
     ip = _client_ip(ctx, request)
-    w_err = _check_write_allowed(ctx, ip, "POST", "/v1/collab/leases/release")
+    w_err = require_write_access(ctx, request, endpoint="/v1/collab/leases/release")
     if w_err is not None:
         return w_err
     caller = get_caller_identity(request)

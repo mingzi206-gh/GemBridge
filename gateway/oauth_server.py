@@ -72,6 +72,9 @@ _CLIENT_ALIAS_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]{1,32}$")
 _LAST_SEEN_TOUCH_INTERVAL_S = 60.0
 _MAX_LAST_SEEN_TRACKED = 512
 
+PROFILE_RANK: dict[str, int] = {"readonly": 0, "standard": 1, "power": 2}
+VALID_GRANT_PROFILES: frozenset[str] = frozenset({"inherit", "power", "standard", "readonly"})
+
 _SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,253}$")
 _SAFE_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,31}$")
 _FORBIDDEN_REDIRECT_SCHEMES = frozenset(
@@ -117,6 +120,110 @@ def _sha256_hex(val: str) -> str:
 def _pkce_s256(verifier: str) -> str:
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def normalize_grant_profile(raw: Any, *, default: str = "inherit", strict: bool = False) -> str:
+    """Normalize an OAuth grant max_profile value (fail-closed to 'readonly' when strict=False)."""
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        if strict:
+            raise ValueError(f"Invalid grant profile: {raw!r}. Expected one of: inherit, power, standard, readonly.")
+        return "readonly"
+    val = raw.strip().lower()
+    if not val:
+        return default
+    if val in VALID_GRANT_PROFILES:
+        return val
+    if strict:
+        raise ValueError(f"Invalid grant profile: {raw!r}. Expected one of: inherit, power, standard, readonly.")
+    return "readonly"
+
+
+def compute_effective_profile(
+    global_profile: str,
+    grant_max_profile: str = "inherit",
+    endpoint_cap: str = "power",
+    token_resource: str = "",
+) -> str:
+    """Compute monotonic min(global_profile, grant_max_profile, endpoint_cap) fail-closed."""
+    g_raw = global_profile.strip().lower() if isinstance(global_profile, str) else ""
+    g_prof = g_raw if g_raw in PROFILE_RANK else "readonly"
+
+    if grant_max_profile is None:
+        raw_grant = "inherit"
+    elif isinstance(grant_max_profile, str):
+        raw_grant = grant_max_profile.strip().lower() or "inherit"
+    else:
+        raw_grant = ""
+    grant_cap = "power" if raw_grant == "inherit" else (raw_grant if raw_grant in PROFILE_RANK else "readonly")
+
+    if endpoint_cap is None:
+        raw_ep = "power"
+    elif isinstance(endpoint_cap, str):
+        raw_ep = endpoint_cap.strip().lower() or "power"
+    else:
+        raw_ep = ""
+    ep_cap = raw_ep if raw_ep in PROFILE_RANK else "readonly"
+
+    if str(token_resource or "").strip().rstrip("/").lower().endswith("/mcp/ro"):
+        ep_cap = "readonly"
+
+    return min((g_prof, grant_cap, ep_cap), key=lambda p: PROFILE_RANK[p])
+
+
+def _normalize_and_validate_oauth_resource(raw_resource: str, base_url: str) -> str:
+    """Validate and canonicalize RFC 8707 OAuth resource ('', {base}/mcp, or {base}/mcp/ro)."""
+    if raw_resource is None:
+        return ""
+    if not isinstance(raw_resource, str):
+        raise ValueError("Invalid resource parameter.")
+    raw = raw_resource.strip()
+    if not raw:
+        return ""
+    if len(raw) > 512 or any(ord(ch) < 32 or ord(ch) == 127 or ch in (" ", "\\") for ch in raw):
+        raise ValueError("Invalid characters in resource parameter.")
+
+    base = str(base_url or "").strip().rstrip("/")
+    base_p = urlparse(base)
+    base_path = (base_p.path or "").rstrip("/")
+
+    if raw.startswith("/") and not raw.startswith("//"):
+        p = urlparse(raw)
+        if p.netloc or p.query or p.fragment:
+            raise ValueError("Invalid resource path.")
+        norm_path = (p.path or "").rstrip("/")
+        if norm_path == "/mcp":
+            return f"{base}/mcp"
+        if norm_path == "/mcp/ro":
+            return f"{base}/mcp/ro"
+        raise ValueError("resource must target /mcp or /mcp/ro on this gateway.")
+
+    p = urlparse(raw)
+    if p.query or p.fragment or p.username is not None or p.password is not None or "@" in (p.netloc or ""):
+        raise ValueError("Invalid resource URL.")
+    scheme = (p.scheme or "").lower()
+    base_scheme = (base_p.scheme or "").lower()
+    if scheme not in ("http", "https") or not p.hostname:
+        raise ValueError("Invalid resource URL scheme or host.")
+    try:
+        r_port = p.port
+        b_port = base_p.port
+    except ValueError as exc:
+        raise ValueError("Invalid port in resource URL.") from exc
+    if (scheme == "https" and r_port == 443) or (scheme == "http" and r_port == 80):
+        r_port = None
+    if (base_scheme == "https" and b_port == 443) or (base_scheme == "http" and b_port == 80):
+        b_port = None
+    if scheme != base_scheme or (p.hostname or "").lower() != (base_p.hostname or "").lower() or r_port != b_port:
+        raise ValueError("resource origin does not match this gateway.")
+
+    norm_path = (p.path or "").rstrip("/")
+    if norm_path == f"{base_path}/mcp":
+        return f"{base}/mcp"
+    if norm_path == f"{base_path}/mcp/ro":
+        return f"{base}/mcp/ro"
+    raise ValueError("resource must target /mcp or /mcp/ro on this gateway.")
 
 
 def validate_client_alias(raw: str) -> str:
@@ -285,7 +392,8 @@ class OAuthStore:
                     scope TEXT NOT NULL,
                     api_token_fp TEXT NOT NULL,
                     expires_at REAL NOT NULL,
-                    alias TEXT NOT NULL DEFAULT ''
+                    alias TEXT NOT NULL DEFAULT '',
+                    max_profile TEXT NOT NULL DEFAULT 'inherit'
                 );
                 CREATE TABLE IF NOT EXISTS oauth_tokens (
                     access_hash TEXT PRIMARY KEY,
@@ -307,12 +415,14 @@ class OAuthStore:
                     client_name TEXT NOT NULL DEFAULT '',
                     redirect_host TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
-                    last_seen_at REAL NOT NULL
+                    last_seen_at REAL NOT NULL,
+                    max_profile TEXT NOT NULL DEFAULT 'inherit'
                 );
                 CREATE TABLE IF NOT EXISTS pairing_codes (
                     code_hash TEXT PRIMARY KEY,
                     expires_at INTEGER NOT NULL,
-                    alias TEXT NOT NULL DEFAULT ''
+                    alias TEXT NOT NULL DEFAULT '',
+                    max_profile TEXT NOT NULL DEFAULT 'inherit'
                 );
                 """
             )
@@ -322,9 +432,16 @@ class OAuthStore:
             ccols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_codes)").fetchall()}
             if "alias" not in ccols:
                 conn.execute("ALTER TABLE oauth_codes ADD COLUMN alias TEXT NOT NULL DEFAULT ''")
+            if "max_profile" not in ccols:
+                conn.execute("ALTER TABLE oauth_codes ADD COLUMN max_profile TEXT NOT NULL DEFAULT 'inherit'")
+            gcols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_grants)").fetchall()}
+            if "max_profile" not in gcols:
+                conn.execute("ALTER TABLE oauth_grants ADD COLUMN max_profile TEXT NOT NULL DEFAULT 'inherit'")
             pcols = {row[1] for row in conn.execute("PRAGMA table_info(pairing_codes)").fetchall()}
             if "alias" not in pcols:
                 conn.execute("ALTER TABLE pairing_codes ADD COLUMN alias TEXT NOT NULL DEFAULT ''")
+            if "max_profile" not in pcols:
+                conn.execute("ALTER TABLE pairing_codes ADD COLUMN max_profile TEXT NOT NULL DEFAULT 'inherit'")
             tcols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_tokens)").fetchall()}
             if "rotated_at" not in tcols:
                 conn.execute("ALTER TABLE oauth_tokens ADD COLUMN rotated_at REAL NOT NULL DEFAULT 0")
@@ -453,9 +570,15 @@ class OAuthStore:
         finally:
             conn.close()
 
-    def create_pairing_code(self, ttl_sec: int = OAUTH_PAIRING_TTL_S, alias: str = "") -> dict[str, Any]:
+    def create_pairing_code(
+        self,
+        ttl_sec: int = OAUTH_PAIRING_TTL_S,
+        alias: str = "",
+        max_profile: str = "inherit",
+    ) -> dict[str, Any]:
         ttl = max(1, min(600, int(ttl_sec)))
         clean_alias = validate_client_alias(alias)
+        clean_profile = normalize_grant_profile(max_profile, default="inherit", strict=True)
         raw_chars = "".join(secrets.choice(PAIRING_CODE_ALPHABET) for _ in range(8))
         formatted = f"{raw_chars[:4]}-{raw_chars[4:]}"
         now = time.time()
@@ -467,8 +590,8 @@ class OAuthStore:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("DELETE FROM pairing_codes WHERE expires_at < ?", (now,))
                 conn.execute(
-                    "INSERT OR REPLACE INTO pairing_codes (code_hash, expires_at, alias) VALUES (?, ?, ?)",
-                    (code_hash, expires_at, clean_alias),
+                    "INSERT OR REPLACE INTO pairing_codes (code_hash, expires_at, alias, max_profile) VALUES (?, ?, ?, ?)",
+                    (code_hash, expires_at, clean_alias, clean_profile),
                 )
                 conn.execute(
                     """
@@ -485,14 +608,20 @@ class OAuthStore:
                 raise
             finally:
                 conn.close()
-        return {"code": formatted, "expires_at": expires_at, "ttl_sec": ttl, "alias": clean_alias}
+        return {
+            "code": formatted,
+            "expires_at": expires_at,
+            "ttl_sec": ttl,
+            "alias": clean_alias,
+            "max_profile": clean_profile,
+        }
 
-    def consume_pairing_code_with_alias(self, raw: str) -> tuple[bool, str]:
+    def consume_pairing_code_with_meta(self, raw: str) -> tuple[bool, str, str]:
         if not isinstance(raw, str):
-            return False, ""
+            return False, "", "inherit"
         cleaned = re.sub(r"[\s\-]+", "", raw).upper()
         if not _PAIRING_CODE_RE.match(cleaned):
-            return False, ""
+            return False, "", "inherit"
         now = time.time()
         code_hash = _sha256_hex(cleaned)
         with self._lock:
@@ -500,33 +629,44 @@ class OAuthStore:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT expires_at, alias FROM pairing_codes WHERE code_hash = ?",
+                    "SELECT expires_at, alias, max_profile FROM pairing_codes WHERE code_hash = ?",
                     (code_hash,),
                 ).fetchone()
                 conn.execute("DELETE FROM pairing_codes WHERE code_hash = ? OR expires_at < ?", (code_hash, now))
                 conn.commit()
                 if not row or float(row["expires_at"]) < now:
-                    return False, ""
+                    return False, "", "inherit"
                 stored_alias = str(row["alias"] or "").strip()
                 try:
                     stored_alias = validate_client_alias(stored_alias)
                 except ValueError:
                     stored_alias = ""
-                return True, stored_alias
+                stored_profile = normalize_grant_profile(row["max_profile"], default="inherit", strict=False)
+                return True, stored_alias, stored_profile
             except Exception:
                 conn.rollback()
                 raise
             finally:
                 conn.close()
 
+    def consume_pairing_code_with_alias(self, raw: str) -> tuple[bool, str]:
+        ok, alias, _ = self.consume_pairing_code_with_meta(raw)
+        return ok, alias
+
     def consume_pairing_code(self, raw: str) -> bool:
-        ok, _ = self.consume_pairing_code_with_alias(raw)
+        ok, _, _ = self.consume_pairing_code_with_meta(raw)
         return ok
 
-    def create_csrf(self, client_id: str, redirect_uri: str = "", code_challenge: str = "") -> str:
+    def create_csrf(
+        self,
+        client_id: str,
+        redirect_uri: str = "",
+        code_challenge: str = "",
+        resource: str = "",
+    ) -> str:
         raw = secrets.token_urlsafe(24)
         now = time.time()
-        binding_hash = _sha256_hex(f"{client_id}\n{redirect_uri}\n{code_challenge}")
+        binding_hash = _sha256_hex(f"{client_id}\n{redirect_uri}\n{code_challenge}\n{resource}")
         with self._lock:
             conn = self._connect()
             try:
@@ -544,12 +684,19 @@ class OAuthStore:
                 conn.close()
         return raw
 
-    def consume_csrf(self, raw: str, client_id: str, redirect_uri: str = "", code_challenge: str = "") -> bool:
+    def consume_csrf(
+        self,
+        raw: str,
+        client_id: str,
+        redirect_uri: str = "",
+        code_challenge: str = "",
+        resource: str = "",
+    ) -> bool:
         if not raw or not client_id:
             return False
         now = time.time()
         h = _sha256_hex(raw)
-        expected_binding = _sha256_hex(f"{client_id}\n{redirect_uri}\n{code_challenge}")
+        expected_binding = _sha256_hex(f"{client_id}\n{redirect_uri}\n{code_challenge}\n{resource}")
         with self._lock:
             conn = self._connect()
             try:
@@ -591,6 +738,7 @@ class OAuthStore:
         *,
         alias: str = "",
         redirect_uri: str = "",
+        max_profile: str | None = None,
     ) -> None:
         if not family_id:
             return
@@ -599,10 +747,17 @@ class OAuthStore:
             (family_id,),
         ).fetchone()
         if existing is not None:
-            conn.execute(
-                "UPDATE oauth_grants SET last_seen_at = ? WHERE family_id = ?",
-                (now, family_id),
-            )
+            if max_profile is not None:
+                clean_profile = normalize_grant_profile(max_profile, default="inherit", strict=False)
+                conn.execute(
+                    "UPDATE oauth_grants SET last_seen_at = ?, max_profile = ? WHERE family_id = ?",
+                    (now, clean_profile, family_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE oauth_grants SET last_seen_at = ? WHERE family_id = ?",
+                    (now, family_id),
+                )
             self._record_last_seen_touch_locked(family_id, now)
             return
         crow = conn.execute(
@@ -625,19 +780,22 @@ class OAuthStore:
             except ValueError:
                 clean_alias = ""
         grant_alias = clean_alias or _auto_grant_alias(client_name, family_id)
+        insert_profile = normalize_grant_profile(max_profile, default="inherit", strict=False)
+        update_profile_flag = 1 if max_profile is not None else 0
         conn.execute(
             """
             INSERT INTO oauth_grants
-              (family_id, client_id, alias, client_name, redirect_host, created_at, last_seen_at)
-            VALUES (?,?,?,?,?,?,?)
+              (family_id, client_id, alias, client_name, redirect_host, created_at, last_seen_at, max_profile)
+            VALUES (?,?,?,?,?,?,?,?)
             ON CONFLICT(family_id) DO UPDATE SET
               client_id=excluded.client_id,
               alias=CASE WHEN excluded.alias != '' THEN excluded.alias ELSE oauth_grants.alias END,
               client_name=CASE WHEN excluded.client_name != '' THEN excluded.client_name ELSE oauth_grants.client_name END,
               redirect_host=CASE WHEN excluded.redirect_host != '' THEN excluded.redirect_host ELSE oauth_grants.redirect_host END,
-              last_seen_at=excluded.last_seen_at
+              last_seen_at=excluded.last_seen_at,
+              max_profile=CASE WHEN ? THEN excluded.max_profile ELSE oauth_grants.max_profile END
             """,
-            (family_id, client_id, grant_alias, client_name, rhost, now, now),
+            (family_id, client_id, grant_alias, client_name, rhost, now, now, insert_profile, update_profile_flag),
         )
         self._record_last_seen_touch_locked(family_id, now)
 
@@ -650,8 +808,10 @@ class OAuthStore:
         resource: str,
         scope: str,
         alias: str = "",
+        max_profile: str = "inherit",
     ) -> str:
         clean_alias = validate_client_alias(alias)
+        clean_profile = normalize_grant_profile(max_profile, default="inherit", strict=False)
         raw = secrets.token_urlsafe(32)
         now = time.time()
         with self._lock:
@@ -662,8 +822,8 @@ class OAuthStore:
                 conn.execute(
                     """
                     INSERT INTO oauth_codes
-                      (code_hash, client_id, redirect_uri, code_challenge, resource, scope, api_token_fp, expires_at, alias)
-                    VALUES (?,?,?,?,?,?,?,?,?)
+                      (code_hash, client_id, redirect_uri, code_challenge, resource, scope, api_token_fp, expires_at, alias, max_profile)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         _sha256_hex(raw),
@@ -675,6 +835,7 @@ class OAuthStore:
                         self.api_token_fp,
                         now + OAUTH_CODE_TTL_S,
                         clean_alias,
+                        clean_profile,
                     ),
                 )
                 conn.commit()
@@ -749,6 +910,7 @@ class OAuthStore:
                         family_id,
                     ),
                 )
+                code_max_profile = normalize_grant_profile(row["max_profile"], default="inherit", strict=False)
                 self._upsert_or_touch_grant_locked(
                     conn,
                     family_id,
@@ -756,6 +918,7 @@ class OAuthStore:
                     now,
                     alias=str(row["alias"] or ""),
                     redirect_uri=str(row["redirect_uri"] or ""),
+                    max_profile=code_max_profile,
                 )
                 self._prune_tokens_locked(conn, now)
                 conn.commit()
@@ -960,6 +1123,8 @@ class OAuthStore:
                        t.rotated_at,
                        t.client_id,
                        t.family_id,
+                       t.resource,
+                       COALESCE(g.max_profile, 'inherit') AS max_profile,
                        g.alias AS grant_alias,
                        g.client_name AS grant_client_name,
                        c.client_name AS client_name
@@ -1013,6 +1178,8 @@ class OAuthStore:
                 "alias": alias,
                 "client_name": client_name,
                 "auth_kind": "oauth",
+                "resource": str(row["resource"] or ""),
+                "max_profile": normalize_grant_profile(row["max_profile"], default="readonly", strict=False),
             }
         finally:
             conn.close()
@@ -1054,6 +1221,7 @@ class OAuthStore:
                    g.redirect_host,
                    g.created_at,
                    g.last_seen_at,
+                   g.max_profile,
                    (SELECT COUNT(*) FROM oauth_tokens t
                     WHERE t.family_id = g.family_id
                       AND t.access_expires_at >= ?
@@ -1087,6 +1255,7 @@ class OAuthStore:
                     "created_at": float(r["created_at"]),
                     "last_seen_at": float(r["last_seen_at"]),
                     "active_tokens": int(r["active_tokens"]),
+                    "max_profile": normalize_grant_profile(r["max_profile"], default="inherit", strict=False),
                 }
             )
         return grants
@@ -1111,7 +1280,7 @@ class OAuthStore:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     """
-                    SELECT g.family_id, g.client_id, g.alias, g.client_name, g.redirect_host, g.created_at, g.last_seen_at,
+                    SELECT g.family_id, g.client_id, g.alias, g.client_name, g.redirect_host, g.created_at, g.last_seen_at, g.max_profile,
                            (SELECT COUNT(*) FROM oauth_tokens t
                             WHERE t.family_id = g.family_id
                               AND t.access_expires_at >= ?
@@ -1138,7 +1307,41 @@ class OAuthStore:
                     "created_at": float(row["created_at"]),
                     "last_seen_at": float(row["last_seen_at"]),
                     "active_tokens": int(row["active_tokens"]),
+                    "max_profile": normalize_grant_profile(row["max_profile"], default="inherit", strict=False),
                 }
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def set_grant_max_profile(self, family_id: str, max_profile: str) -> bool:
+        clean_profile = normalize_grant_profile(max_profile, default="inherit", strict=True)
+        fid = (family_id or "").strip()
+        if not fid:
+            return False
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    """
+                    UPDATE oauth_grants
+                    SET max_profile = ?
+                    WHERE family_id = ?
+                      AND EXISTS (
+                          SELECT 1 FROM oauth_tokens t
+                          WHERE t.family_id = oauth_grants.family_id
+                            AND t.refresh_expires_at >= ?
+                            AND t.api_token_fp = ?
+                            AND t.rotated_at = 0
+                      )
+                    """,
+                    (clean_profile, fid, now, self.api_token_fp),
+                )
+                conn.commit()
+                return int(cur.rowcount or 0) > 0
             except Exception:
                 conn.rollback()
                 raise
@@ -1341,10 +1544,14 @@ def _workspace_display_label(workspace_root: Path | str) -> str:
     return f".../{name}" if name else "configured-workspace"
 
 
-def build_protected_resource_metadata(base_url: str) -> dict[str, Any]:
+def build_protected_resource_metadata(base_url: str, resource_path: str = "/mcp") -> dict[str, Any]:
+    base = str(base_url or "").strip().rstrip("/")
+    rpath = "/" + str(resource_path or "/mcp").strip().strip("/")
+    if rpath == "/":
+        rpath = "/mcp"
     return {
-        "resource": f"{base_url}/mcp",
-        "authorization_servers": [base_url],
+        "resource": f"{base}{rpath}",
+        "authorization_servers": [base],
         "bearer_methods_supported": ["header"],
         "scopes_supported": ["mcp:tools"],
     }
@@ -1758,7 +1965,15 @@ def build_oauth_routes(
     async def handle_protected_resource_metadata(request: Request) -> JSONResponse:
         base = _public_base_url(request)
         return _no_store_json(
-            build_protected_resource_metadata(base),
+            build_protected_resource_metadata(base, "/mcp"),
+            request=request,
+            allow_methods="GET, OPTIONS",
+        )
+
+    async def handle_protected_resource_metadata_ro(request: Request) -> JSONResponse:
+        base = _public_base_url(request)
+        return _no_store_json(
+            build_protected_resource_metadata(base, "/mcp/ro"),
             request=request,
             allow_methods="GET, OPTIONS",
         )
@@ -1823,35 +2038,52 @@ def build_oauth_routes(
         audit_event(ip, "POST", "/oauth/register", 201, {"client_id": reg["client_id"], "client_name": reg["client_name"]})
         return _no_store_json(reg, status_code=201, request=request, allow_methods="POST, OPTIONS")
 
-    async def _validate_authorize_params(params: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+    async def _validate_authorize_params(params: dict[str, str], base_url: str) -> tuple[dict[str, Any] | None, str, str]:
         response_type = params.get("response_type", "")
         client_id = params.get("client_id", "")
         redirect_uri = params.get("redirect_uri", "")
         code_challenge = params.get("code_challenge", "")
         code_challenge_method = params.get("code_challenge_method", "")
         if response_type != "code":
-            return None, "Only response_type=code is supported."
+            return None, "", "Only response_type=code is supported."
         client = await asyncio.to_thread(oauth_store.get_client, client_id)
         if not client:
-            return None, "Unknown client_id (register first via POST /oauth/register)."
+            return None, "", "Unknown client_id (register first via POST /oauth/register)."
         if redirect_uri not in client["redirect_uris"]:
-            return None, "redirect_uri does not match registered client."
+            return None, "", "redirect_uri does not match registered client."
         if code_challenge_method != "S256" or not (43 <= len(code_challenge) <= 128):
-            return None, "PKCE S256 code_challenge is mandatory."
-        return client, ""
+            return None, "", "PKCE S256 code_challenge is mandatory."
+        try:
+            norm_resource = _normalize_and_validate_oauth_resource(params.get("resource", ""), base_url)
+        except ValueError as exc:
+            return None, "", str(exc)
+        return client, norm_resource, ""
+
+    def _effective_consent_state(st: dict[str, Any], norm_resource: str) -> dict[str, Any]:
+        if norm_resource.rstrip("/").lower().endswith("/mcp/ro"):
+            return {
+                **st,
+                "read_only": True,
+                "allow_shell": False,
+                "allow_desktop_handoff": False,
+            }
+        return st
 
     async def handle_oauth_authorize_get(request: Request) -> Response:
         ip = client_ip(request)
+        base = _public_base_url(request)
         qp = {k: v for k, v in request.query_params.items()}
-        client, err = await _validate_authorize_params(qp)
+        client, norm_resource, err = await _validate_authorize_params(qp, base)
         if err or client is None:
             audit_event(ip, "GET", "/oauth/authorize", 400, {"error": err})
             return _no_store_json({"error": "invalid_request", "error_description": err}, status_code=400)
+        csrf_resource = norm_resource or f"{base}/mcp"
         csrf = await asyncio.to_thread(
             oauth_store.create_csrf,
             client["client_id"],
             qp["redirect_uri"],
             qp["code_challenge"],
+            csrf_resource,
         )
         hidden = {
             "csrf": csrf,
@@ -1862,10 +2094,10 @@ def build_oauth_routes(
             "code_challenge_method": "S256",
             "state": qp.get("state", ""),
             "scope": qp.get("scope", "mcp:tools") or "mcp:tools",
-            "resource": qp.get("resource", ""),
+            "resource": norm_resource,
         }
         rhost = _redirect_display_host(qp["redirect_uri"])
-        st = _runtime_state()
+        st = _effective_consent_state(_runtime_state(), norm_resource)
         page = _render_consent_html(
             client_name=client["client_name"],
             redirect_host=rhost,
@@ -1882,6 +2114,7 @@ def build_oauth_routes(
 
     async def handle_oauth_authorize_post(request: Request) -> Response:
         ip = client_ip(request)
+        base = _public_base_url(request)
         try:
             raw = await _read_bounded_bytes(request, MAX_FORM_BODY_BYTES)
             parsed_qs = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
@@ -1890,7 +2123,7 @@ def build_oauth_routes(
             audit_event(ip, "POST", "/oauth/authorize", 400, {"reason": "bad_form"})
             return _no_store_json({"error": "invalid_request", "error_description": str(exc)}, status_code=400)
 
-        client, err = await _validate_authorize_params(form)
+        client, norm_resource, err = await _validate_authorize_params(form, base)
         if err or client is None:
             audit_event(ip, "POST", "/oauth/authorize", 400, {"reason": "bad_params", "error": err})
             return _no_store_json({"error": "invalid_request", "error_description": err}, status_code=400)
@@ -1899,14 +2132,16 @@ def build_oauth_routes(
         state = form.get("state", "")
         raw_alias = form.get("client_alias", "")
         rhost = _redirect_display_host(redirect_uri)
-        st = _runtime_state()
+        st = _effective_consent_state(_runtime_state(), norm_resource)
 
+        csrf_resource = norm_resource or f"{base}/mcp"
         csrf_ok = await asyncio.to_thread(
             oauth_store.consume_csrf,
             form.get("csrf", ""),
             client["client_id"],
             redirect_uri,
             form["code_challenge"],
+            csrf_resource,
         )
         if not csrf_ok:
             audit_event(ip, "POST", "/oauth/authorize", 400, {"client_id": client["client_id"], "reason": "csrf_invalid_or_expired"})
@@ -1915,6 +2150,7 @@ def build_oauth_routes(
                 client["client_id"],
                 redirect_uri,
                 form["code_challenge"],
+                csrf_resource,
             )
             hidden = {
                 "csrf": fresh_csrf,
@@ -1925,7 +2161,7 @@ def build_oauth_routes(
                 "code_challenge_method": "S256",
                 "state": state,
                 "scope": form.get("scope", "mcp:tools") or "mcp:tools",
-                "resource": form.get("resource", ""),
+                "resource": norm_resource,
             }
             page = _render_consent_html(
                 client_name=client["client_name"],
@@ -1964,6 +2200,7 @@ def build_oauth_routes(
                 client["client_id"],
                 redirect_uri,
                 form["code_challenge"],
+                csrf_resource,
             )
             hidden = {
                 "csrf": new_csrf,
@@ -1974,7 +2211,7 @@ def build_oauth_routes(
                 "code_challenge_method": "S256",
                 "state": state,
                 "scope": form.get("scope", "mcp:tools") or "mcp:tools",
-                "resource": form.get("resource", ""),
+                "resource": norm_resource,
             }
             page = _render_consent_html(
                 client_name=client["client_name"],
@@ -1995,10 +2232,13 @@ def build_oauth_routes(
         eff_api_token = api_token() if callable(api_token) else api_token
         auth_method = ""
         pairing_alias = ""
+        pairing_max_profile = "inherit"
         if submitted and eff_api_token and hmac.compare_digest(submitted, eff_api_token):
             auth_method = "gateway_token"
         elif submitted:
-            pairing_ok, pairing_alias = await asyncio.to_thread(oauth_store.consume_pairing_code_with_alias, submitted)
+            pairing_ok, pairing_alias, pairing_max_profile = await asyncio.to_thread(
+                oauth_store.consume_pairing_code_with_meta, submitted
+            )
             if pairing_ok:
                 auth_method = "pairing_code"
         if not auth_method:
@@ -2009,6 +2249,7 @@ def build_oauth_routes(
                 client["client_id"],
                 redirect_uri,
                 form["code_challenge"],
+                csrf_resource,
             )
             hidden = {
                 "csrf": new_csrf,
@@ -2019,7 +2260,7 @@ def build_oauth_routes(
                 "code_challenge_method": "S256",
                 "state": state,
                 "scope": form.get("scope", "mcp:tools") or "mcp:tools",
-                "resource": form.get("resource", ""),
+                "resource": norm_resource,
             }
             page = _render_consent_html(
                 client_name=client["client_name"],
@@ -2042,9 +2283,10 @@ def build_oauth_routes(
             client_id=client["client_id"],
             redirect_uri=redirect_uri,
             code_challenge=form["code_challenge"],
-            resource=form.get("resource", ""),
+            resource=norm_resource,
             scope=form.get("scope", "mcp:tools") or "mcp:tools",
             alias=effective_alias,
+            max_profile=pairing_max_profile,
         )
         audit_detail: dict[str, Any] = {
             "client_id": client["client_id"],
@@ -2053,6 +2295,10 @@ def build_oauth_routes(
         }
         if effective_alias:
             audit_detail["alias"] = effective_alias
+        if pairing_max_profile != "inherit":
+            audit_detail["max_profile"] = pairing_max_profile
+        if norm_resource:
+            audit_detail["resource"] = norm_resource
         audit_event(ip, "POST", "/oauth/authorize", 302, audit_detail)
         return _redirect_with({"code": code, "state": state})
 
@@ -2135,10 +2381,14 @@ def build_oauth_routes(
         Route("/.well-known/oauth-protected-resource", _preflight_handler("GET, OPTIONS"), methods=["OPTIONS"]),
         Route("/.well-known/oauth-protected-resource/mcp", handle_protected_resource_metadata, methods=["GET"]),
         Route("/.well-known/oauth-protected-resource/mcp", _preflight_handler("GET, OPTIONS"), methods=["OPTIONS"]),
+        Route("/.well-known/oauth-protected-resource/mcp/ro", handle_protected_resource_metadata_ro, methods=["GET"]),
+        Route("/.well-known/oauth-protected-resource/mcp/ro", _preflight_handler("GET, OPTIONS"), methods=["OPTIONS"]),
         Route("/.well-known/oauth-authorization-server", handle_auth_server_metadata, methods=["GET"]),
         Route("/.well-known/oauth-authorization-server", _preflight_handler("GET, OPTIONS"), methods=["OPTIONS"]),
         Route("/.well-known/oauth-authorization-server/mcp", handle_auth_server_metadata, methods=["GET"]),
         Route("/.well-known/oauth-authorization-server/mcp", _preflight_handler("GET, OPTIONS"), methods=["OPTIONS"]),
+        Route("/.well-known/oauth-authorization-server/mcp/ro", handle_auth_server_metadata, methods=["GET"]),
+        Route("/.well-known/oauth-authorization-server/mcp/ro", _preflight_handler("GET, OPTIONS"), methods=["OPTIONS"]),
         Route("/.well-known/openid-configuration", handle_auth_server_metadata, methods=["GET"]),
         Route("/.well-known/openid-configuration", _preflight_handler("GET, OPTIONS"), methods=["OPTIONS"]),
         Route("/oauth/register", handle_oauth_register, methods=["POST"]),

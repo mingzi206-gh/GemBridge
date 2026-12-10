@@ -834,6 +834,15 @@ def _run_up(args: argparse.Namespace) -> int:
 
 
 def _run_pair(args: argparse.Namespace) -> int:
+    raw_profile = getattr(args, "profile", None)
+    read_only = bool(getattr(args, "read_only", False))
+    if read_only and raw_profile and raw_profile != "readonly":
+        sys.stderr.write(
+            f"[ERROR] Conflicting flags: --read-only cannot be combined with --profile {raw_profile}.\n"
+        )
+        return 2
+    max_profile = "readonly" if read_only else (raw_profile or "inherit")
+
     home_dir = Path(args.home).expanduser().resolve() if args.home else cfg.resolve_home()
     env_file = home_dir / "gateway.env"
     if not env_file.is_file():
@@ -852,9 +861,10 @@ def _run_pair(args: argparse.Namespace) -> int:
         return 1
 
     url = f"http://127.0.0.1:{port}/_local/api/oauth/pairing-code"
+    payload = json.dumps({"max_profile": max_profile}).encode("utf-8")
     req = urllib.request.Request(
         url,
-        data=b"{}",
+        data=payload,
         method="POST",
         headers={
             "Authorization": f"Bearer {token}",
@@ -881,11 +891,14 @@ def _run_pair(args: argparse.Namespace) -> int:
     code = data.get("code", "")
     ttl_sec = data.get("ttl_sec", 120)
     mcp_url = data.get("mcp_url") or f"http://127.0.0.1:{port}/mcp"
+    eff_profile = str(data.get("max_profile") or max_profile or "inherit").strip().lower()
     print("=" * 64)
     print("  GemBridge One-Time OAuth Pairing Code")
     print("-" * 64)
     print(f"  Pairing Code   : {code}")
     print(f"  Valid For      : {ttl_sec}s (single-use; master token stays private)")
+    if eff_profile != "inherit":
+        print(f"  Profile Cap    : {eff_profile}")
     print(f"  MCP Endpoint   : {mcp_url}")
     print("=" * 64)
     return 0
@@ -919,6 +932,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pair = sub.add_parser("pair", help="Generate a 2-minute one-time OAuth pairing code (XXXX-XXXX)")
     p_pair.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
     p_pair.add_argument("--port", type=int, default=0, help="Override local port (default: from gateway.env or 8787)")
+    p_pair.add_argument("--read-only", action="store_true", help="Issue a read-only pairing code (shorthand for --profile readonly)")
+    p_pair.add_argument(
+        "--profile",
+        choices=("readonly", "standard", "power", "inherit"),
+        default=None,
+        help="Cap the OAuth grant created by this pairing code to a maximum security profile",
+    )
     p_pair.add_argument("--json", action="store_true", help="Output pairing code metadata as JSON")
 
     p_doc = sub.add_parser("doctor", help="Diagnose local GemBridge installation, ACLs, port, tunnels, and state")

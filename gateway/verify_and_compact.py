@@ -380,6 +380,7 @@ def validate_verify_spec(
     *,
     verify_cwd: str = ".",
     verify_timeout_sec: int = 20,
+    effective_profile: str | None = None,
 ) -> dict[str, Any]:
     """
     Validate and pre-resolve an inline `verify` specification BEFORE mutating workspace files.
@@ -387,6 +388,20 @@ def validate_verify_spec(
       - str: e.g. `"pytest tests/test_foo.py -q"` (shell in Power mode; allowlisted map in Standard mode)
       - dict: `{"tool": "pytest", "args": ["tests/test_foo.py", "-q"], "cwd": "."}` (works in Power & Standard)
     """
+    if effective_profile is not None:
+        eff_prof = effective_profile.strip().lower()
+        eff_ro = eff_prof not in ("standard", "power")
+        eff_shell = (eff_prof == "power") and ctx.runtime.is_allow_shell()
+    else:
+        eff_ro = ctx.runtime.is_read_only()
+        eff_shell = ctx.runtime.is_allow_shell() and not eff_ro
+
+    if eff_ro:
+        raise GatewayPermissionError(
+            "Inline verify is blocked in read-only mode",
+            hint="Switch to Standard or Power mode to run inline verification commands.",
+        )
+
     timeout_s = max(1, min(ctx.max_sync_timeout, int(verify_timeout_sec or 20)))
     raw_cwd = str(verify_cwd or ".").strip() or "."
     if isinstance(verify, dict) and verify.get("cwd"):
@@ -401,8 +416,6 @@ def validate_verify_spec(
             hint=f"Run verify from a writable workspace directory or switch {root_prefix} to :rw in /ui.",
         )
 
-    eff_shell = ctx.runtime.is_allow_shell() and not ctx.runtime.is_read_only()
-
     if isinstance(verify, dict):
         tool = str(verify.get("tool", "")).strip()
         args = verify.get("args") or []
@@ -413,7 +426,13 @@ def validate_verify_spec(
         if tool == "shell" and args and exec_policy._is_pure_sleep_command(args[0]):
             raise ValueError("verify command cannot be a pure sleep")
         argv, eff_cwd, eff_root = exec_policy._build_allowlisted_argv(
-            ctx, tool, args, cwd_resolved, base_root=base_root, root_prefix=root_prefix
+            ctx,
+            tool,
+            args,
+            cwd_resolved,
+            base_root=base_root,
+            root_prefix=root_prefix,
+            effective_profile=effective_profile,
         )
         return {
             "tool": tool,
@@ -446,7 +465,13 @@ def validate_verify_spec(
                 )
             tool, args = mapped
             argv, eff_cwd, eff_root = exec_policy._build_allowlisted_argv(
-                ctx, tool, args, cwd_resolved, base_root=base_root, root_prefix=root_prefix
+                ctx,
+                tool,
+                args,
+                cwd_resolved,
+                base_root=base_root,
+                root_prefix=root_prefix,
+                effective_profile=effective_profile,
             )
             return {
                 "tool": tool,
@@ -466,7 +491,13 @@ def validate_verify_spec(
         if mapped_hint is not None and first_tok in ("python_check", "go_test", "cargo_check", "npm_test", "bun_test"):
             tool, args = mapped_hint
             argv, eff_cwd, eff_root = exec_policy._build_allowlisted_argv(
-                ctx, tool, args, cwd_resolved, base_root=base_root, root_prefix=root_prefix
+                ctx,
+                tool,
+                args,
+                cwd_resolved,
+                base_root=base_root,
+                root_prefix=root_prefix,
+                effective_profile=effective_profile,
             )
             return {
                 "tool": tool,

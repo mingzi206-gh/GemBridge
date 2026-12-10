@@ -26,7 +26,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from . import config as cfg
-from .oauth_server import RESERVED_ALIASES
+from .oauth_server import (
+    PROFILE_RANK,
+    RESERVED_ALIASES,
+    VALID_GRANT_PROFILES,
+    compute_effective_profile,
+    normalize_grant_profile,
+)
 from .context import (
     AUTH_GLOBAL_RECOVERY_MAX_PER_SEC,
     AUTH_MAX_FAILS,
@@ -58,6 +64,8 @@ class CallerIdentity:
     client_id: str = ""
     family_id: str = ""
     trust: str = "agent"  # "human" | "agent"
+    max_profile: str = "inherit"
+    resource: str = ""
 
 
 LOCAL_HUMAN_IDENTITY = CallerIdentity(
@@ -298,7 +306,7 @@ class _SetupGateMiddleware:
         if scope.get("type") == "http" and self.ctx.runtime.is_setup_required():
             path = str(scope.get("path") or "")
             if (
-                path == "/mcp"
+                path in ("/mcp", "/mcp/ro")
                 or path == "/oauth/authorize"
                 or path.startswith("/v1/")
                 or path == "/jobs"
@@ -397,14 +405,51 @@ def _set_writes_paused(ctx: GatewayContext, paused: bool) -> bool:
     return ctx.set_writes_paused(paused)
 
 
-def _check_write_allowed(ctx: GatewayContext, ip: str, method: str, endpoint: str) -> JSONResponse | None:
-    if ctx.runtime.is_read_only():
-        audit_event(ctx, ip, method, endpoint, 403, {"reason": "read_only_mode"})
+def resolve_effective_profile(ctx: GatewayContext, request: Request | None) -> str:
+    """Compute monotonic min(global_profile, caller.max_profile, endpoint_cap, token_resource)."""
+    global_profile = ctx.runtime.get_security_profile()
+    if request is None:
+        return compute_effective_profile(global_profile)
+    state = getattr(request, "state", None)
+    identity = getattr(state, "caller_identity", None) if state is not None else None
+    grant_max = getattr(identity, "max_profile", "inherit") if identity is not None else "inherit"
+    token_res = getattr(identity, "resource", "") if identity is not None else ""
+    raw_ep = getattr(state, "endpoint_profile_cap", "power") if state is not None else "power"
+    endpoint_cap = str(raw_ep or "power")
+    return compute_effective_profile(global_profile, grant_max, endpoint_cap, token_res)
+
+
+def _check_write_allowed(
+    ctx: GatewayContext,
+    ip: str,
+    method: str,
+    endpoint: str,
+    *,
+    request: Request | None = None,
+    require_shell: bool = False,
+) -> JSONResponse | None:
+    eff = resolve_effective_profile(ctx, request)
+    if eff == "readonly":
+        reason = "read_only_mode" if ctx.runtime.is_read_only() else "caller_read_only"
+        audit_event(ctx, ip, method, endpoint, 403, {"reason": reason, "effective_profile": eff})
+        msg = (
+            "Gateway is in read-only mode (security_profile=readonly)"
+            if ctx.runtime.is_read_only()
+            else "Caller is restricted to read-only access (effective_profile=readonly)"
+        )
         return _error_json(
             ctx,
             403,
-            "Gateway is in read-only mode (security_profile=readonly)",
-            hint="Switch to Standard or Power mode in /ui (or set TASK_GATEWAY_READ_ONLY=0 in gateway.env) to allow writes.",
+            msg,
+            hint="Switch to Standard or Power mode in /ui (or use a non-readonly grant on /mcp) to allow writes.",
+        )
+    if require_shell and (eff != "power" or not ctx.runtime.is_allow_shell()):
+        audit_event(ctx, ip, method, endpoint, 403, {"reason": "shell_requires_power", "effective_profile": eff})
+        return _error_json(
+            ctx,
+            403,
+            "Shell execution is disabled (requires Power mode / effective_profile=power)",
+            hint="Switch to Power mode in /ui (and ensure this grant is not capped to standard/readonly).",
         )
     if ctx.is_writes_paused():
         audit_event(ctx, ip, method, endpoint, 423, {"reason": "writes_paused_ui"})
@@ -551,6 +596,8 @@ def _identity_from_oauth_info(info: dict[str, Any]) -> CallerIdentity:
     if author.lower() in RESERVED_ALIASES:
         suffix = family_id[4:8] if family_id.startswith("fam_") and len(family_id) >= 8 else (client_id[-4:] or "0000")
         author = f"oauth-{suffix}"
+    max_profile = normalize_grant_profile(info.get("max_profile"), default="inherit", strict=False)
+    resource = str(info.get("resource") or "").strip()
     return CallerIdentity(
         auth_kind="oauth",
         principal_id=principal_id,
@@ -558,6 +605,8 @@ def _identity_from_oauth_info(info: dict[str, Any]) -> CallerIdentity:
         client_id=client_id,
         family_id=family_id,
         trust="agent",
+        max_profile=max_profile,
+        resource=resource,
     )
 
 
@@ -966,8 +1015,15 @@ def _get_mount_mode(ctx: GatewayContext, root_prefix: str) -> str:
     return ctx.runtime.get_mount_modes().get(alias, "rw")
 
 
-def _active_write_protected_root_files(ctx: GatewayContext) -> set[str]:
-    if ctx.runtime.get_security_profile() == "power":
+def _active_write_protected_root_files(
+    ctx: GatewayContext,
+    *,
+    effective_profile: str | None = None,
+) -> set[str]:
+    prof = (
+        effective_profile if effective_profile is not None else ctx.runtime.get_security_profile()
+    ).strip().lower()
+    if prof == "power":
         return set(ALWAYS_WRITE_PROTECTED_ROOT_FILES)
     return set(WRITE_PROTECTED_ROOT_FILES)
 
@@ -979,6 +1035,7 @@ def resolve_workspace_path_with_root(
     for_write: bool = False,
     must_exist: bool = False,
     reject_links: bool = False,
+    effective_profile: str | None = None,
 ) -> tuple[Path, str, Path, str]:
     ws_root = ctx.get_workspace_root()
     extra_roots = ctx.runtime.get_extra_roots()
@@ -1048,10 +1105,13 @@ def resolve_workspace_path_with_root(
                 f"Write protected path: {raw_path}",
                 hint="ACTIVE_SESSIONS.md is always read-only; use tool='session_sync' to update it.",
             )
+        eff_prof = (
+            effective_profile if effective_profile is not None else ctx.runtime.get_security_profile()
+        ).strip().lower()
         if (
             not root_prefix
             and low_rel in STANDARD_WRITE_PROTECTED_ROOT_FILES
-            and ctx.runtime.get_security_profile() != "power"
+            and eff_prof != "power"
         ):
             raise GatewayPermissionError(
                 f"Write protected governance file: {raw_path}",
@@ -1089,6 +1149,7 @@ def resolve_workspace_path(
     for_write: bool = False,
     must_exist: bool = False,
     reject_links: bool = False,
+    effective_profile: str | None = None,
 ) -> tuple[Path, str]:
     resolved, display_rel, _, _ = resolve_workspace_path_with_root(
         ctx,
@@ -1096,6 +1157,7 @@ def resolve_workspace_path(
         for_write=for_write,
         must_exist=must_exist,
         reject_links=reject_links,
+        effective_profile=effective_profile,
     )
     return resolved, display_rel
 
@@ -1108,12 +1170,18 @@ def _resolve_relative_to_cwd_with_root(
     for_write: bool = False,
     must_exist: bool = False,
     reject_links: bool = False,
+    effective_profile: str | None = None,
 ) -> tuple[Path, str, Path, str]:
     _validate_raw_path_hygiene(raw_arg)
     s = raw_arg.strip()
     if s.startswith("@") or s.startswith(("/", "\\")) or Path(s).is_absolute():
         return resolve_workspace_path_with_root(
-            ctx, s, for_write=for_write, must_exist=must_exist, reject_links=reject_links
+            ctx,
+            s,
+            for_write=for_write,
+            must_exist=must_exist,
+            reject_links=reject_links,
+            effective_profile=effective_profile,
         )
     return resolve_workspace_path_with_root(
         ctx,
@@ -1121,6 +1189,7 @@ def _resolve_relative_to_cwd_with_root(
         for_write=for_write,
         must_exist=must_exist,
         reject_links=reject_links,
+        effective_profile=effective_profile,
     )
 
 
@@ -1132,6 +1201,7 @@ def _resolve_relative_to_cwd(
     for_write: bool = False,
     must_exist: bool = False,
     reject_links: bool = False,
+    effective_profile: str | None = None,
 ) -> tuple[Path, str]:
     resolved, rel, _, _ = _resolve_relative_to_cwd_with_root(
         ctx,
@@ -1140,5 +1210,6 @@ def _resolve_relative_to_cwd(
         for_write=for_write,
         must_exist=must_exist,
         reject_links=reject_links,
+        effective_profile=effective_profile,
     )
     return resolved, rel

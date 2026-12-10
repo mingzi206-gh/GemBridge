@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 import json
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from .. import office_ops
+from ..oauth_server import PROFILE_RANK
 
 if TYPE_CHECKING:
     from . import MCPServerRuntime
@@ -703,21 +705,133 @@ def get_optional_toolset_schema_costs() -> dict[str, dict[str, int]]:
     return out
 
 
-_MUTATING_MCP_TOOLS = frozenset(
-    {
-        "files_patch",
-        "files_write",
-        "files_move",
-        "files_delete",
-        "office_write",
-        "checkpoints_manage",
-        "job_submit",
-        "job_cancel",
-        "shell_exec",
-        "proc_manage",
-        "desktop_handoff",
-    }
-)
+AccessKind = Literal["read", "write", "mixed"]
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    domain: str
+    access: AccessKind
+    schema: dict[str, Any]
+    readonly_validator: Callable[[dict[str, Any]], bool] | None = None
+    requires_shell: bool = False
+    requires_desktop: bool = False
+    optional_feature: str | None = None
+
+
+def _is_exec_tool_readonly(arguments: dict[str, Any]) -> bool:
+    if not isinstance(arguments, dict):
+        return False
+    tool = arguments.get("tool")
+    args = arguments.get("args", [])
+    if args is None:
+        args = []
+    if not isinstance(tool, str) or not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        return False
+    from ..exec_policy import _is_tool_call_readonly  # lazy import to preserve acyclic MCP import DAG
+
+    return bool(_is_tool_call_readonly(tool.strip(), args))
+
+
+def _is_local_http_readonly(arguments: dict[str, Any]) -> bool:
+    if not isinstance(arguments, dict):
+        return False
+    raw = arguments.get("method", "GET")
+    if raw is None:
+        method = "GET"
+    elif isinstance(raw, str):
+        method = raw.strip().upper() or "GET"
+    else:
+        return False
+    return method in ("GET", "HEAD")
+
+
+def _is_memory_manage_readonly(arguments: dict[str, Any]) -> bool:
+    if not isinstance(arguments, dict):
+        return False
+    raw = arguments.get("action")
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in ("search", "get", "stats")
+
+
+def _is_collab_board_readonly(arguments: dict[str, Any]) -> bool:
+    if not isinstance(arguments, dict):
+        return False
+    raw = arguments.get("action")
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in ("read", "resume", "threads", "blockers", "leases")
+
+
+def _build_tool_registry() -> dict[str, ToolSpec]:
+    schemas_by_name: dict[str, dict[str, Any]] = {t["name"]: t for t in MCP_TOOL_DEFINITIONS}
+    schemas_by_name[MCP_SHELL_TOOL_DEFINITION["name"]] = MCP_SHELL_TOOL_DEFINITION
+    schemas_by_name[MCP_PROC_TOOL_DEFINITION["name"]] = MCP_PROC_TOOL_DEFINITION
+    schemas_by_name[MCP_DESKTOP_HANDOFF_TOOL_DEFINITION["name"]] = MCP_DESKTOP_HANDOFF_TOOL_DEFINITION
+    schemas_by_name[MCP_OFFICE_READ_TOOL_DEFINITION["name"]] = MCP_OFFICE_READ_TOOL_DEFINITION
+    schemas_by_name[MCP_OFFICE_WRITE_TOOL_DEFINITION["name"]] = MCP_OFFICE_WRITE_TOOL_DEFINITION
+
+    specs: tuple[ToolSpec, ...] = (
+        ToolSpec("workspace_spec", "workspace", "read", schemas_by_name["workspace_spec"]),
+        ToolSpec("files_list", "files", "read", schemas_by_name["files_list"]),
+        ToolSpec("files_glob", "files", "read", schemas_by_name["files_glob"]),
+        ToolSpec("files_search", "files", "read", schemas_by_name["files_search"]),
+        ToolSpec("files_search_batch", "files", "read", schemas_by_name["files_search_batch"]),
+        ToolSpec("files_outline", "files", "read", schemas_by_name["files_outline"]),
+        ToolSpec("files_read", "files", "read", schemas_by_name["files_read"]),
+        ToolSpec("files_read_batch", "files", "read", schemas_by_name["files_read_batch"]),
+        ToolSpec("files_read_image", "files", "read", schemas_by_name["files_read_image"]),
+        ToolSpec("files_patch", "files", "write", schemas_by_name["files_patch"]),
+        ToolSpec("files_write", "files", "write", schemas_by_name["files_write"]),
+        ToolSpec("files_move", "files", "write", schemas_by_name["files_move"]),
+        ToolSpec("files_delete", "files", "write", schemas_by_name["files_delete"]),
+        ToolSpec(
+            "local_http_check",
+            "net",
+            "mixed",
+            schemas_by_name["local_http_check"],
+            readonly_validator=_is_local_http_readonly,
+        ),
+        ToolSpec(
+            "exec_tool",
+            "exec",
+            "mixed",
+            schemas_by_name["exec_tool"],
+            readonly_validator=_is_exec_tool_readonly,
+        ),
+        ToolSpec("job_submit", "jobs", "write", schemas_by_name["job_submit"]),
+        ToolSpec("job_status", "jobs", "read", schemas_by_name["job_status"]),
+        ToolSpec("job_list", "jobs", "read", schemas_by_name["job_list"]),
+        ToolSpec("job_cancel", "jobs", "write", schemas_by_name["job_cancel"]),
+        ToolSpec("checkpoints_manage", "checkpoints", "write", schemas_by_name["checkpoints_manage"]),
+        ToolSpec(
+            "memory_manage",
+            "memory",
+            "mixed",
+            schemas_by_name["memory_manage"],
+            readonly_validator=_is_memory_manage_readonly,
+            optional_feature="builtin_memory",
+        ),
+        ToolSpec(
+            "collab_board",
+            "collab",
+            "mixed",
+            schemas_by_name["collab_board"],
+            readonly_validator=_is_collab_board_readonly,
+        ),
+        ToolSpec("shell_exec", "shell", "write", schemas_by_name["shell_exec"], requires_shell=True),
+        ToolSpec("proc_manage", "procs", "write", schemas_by_name["proc_manage"], requires_shell=True),
+        ToolSpec("desktop_handoff", "desktop", "write", schemas_by_name["desktop_handoff"], requires_desktop=True),
+        ToolSpec("office_read", "office", "read", schemas_by_name["office_read"], optional_feature="office_read"),
+        ToolSpec("office_write", "office", "write", schemas_by_name["office_write"], optional_feature="office_write"),
+    )
+    return {s.name: s for s in specs}
+
+
+TOOL_REGISTRY: dict[str, ToolSpec] = _build_tool_registry()
+_MUTATING_MCP_TOOLS: frozenset[str] = frozenset(s.name for s in TOOL_REGISTRY.values() if s.access == "write")
 
 
 def list_effective_tool_names(
@@ -781,10 +895,25 @@ def list_effective_native_tool_defs(
     return [t for t in all_native if t["name"] in allowed_names]
 
 
-def build_effective_tool_defs(rt: MCPServerRuntime, state: dict[str, Any]) -> list[dict[str, Any]]:
-    eff_ro = bool(state["read_only"])
-    eff_shell = bool(state["allow_shell"]) and not eff_ro
-    eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
+def build_effective_tool_defs(
+    rt: MCPServerRuntime,
+    state: dict[str, Any],
+    *,
+    effective_profile: str | None = None,
+) -> list[dict[str, Any]]:
+    if effective_profile is not None:
+        raw_ep = effective_profile.strip().lower() if isinstance(effective_profile, str) else ""
+        eff_profile = raw_ep if raw_ep in PROFILE_RANK else "readonly"
+    else:
+        if bool(state.get("read_only")):
+            eff_profile = "readonly"
+        elif bool(state.get("allow_shell")):
+            eff_profile = "power"
+        else:
+            eff_profile = "standard"
+    eff_ro = eff_profile == "readonly"
+    eff_shell = (eff_profile == "power") and bool(state.get("allow_shell", False))
+    eff_desktop = (not eff_ro) and bool(state.get("allow_desktop_handoff", False))
     eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
     eff_disabled_toolsets = normalize_disabled_toolsets(state.get("disabled_toolsets"))
     if not eff_builtin_memory and "memory" not in eff_disabled_toolsets:
@@ -799,6 +928,7 @@ def build_effective_tool_defs(rt: MCPServerRuntime, state: dict[str, Any]) -> li
     hub_gen = rt.hub_cache_token()
     cache_key = (
         (
+            eff_profile,
             eff_ro,
             eff_shell,
             eff_desktop,
@@ -831,36 +961,30 @@ def build_effective_tool_defs(rt: MCPServerRuntime, state: dict[str, Any]) -> li
         for td in defs:
             if td["name"] == "exec_tool":
                 td["inputSchema"]["properties"]["tool"]["enum"] = ro_tools
-                td["annotations"]["readOnlyHint"] = True
-                td["annotations"]["destructiveHint"] = False
                 td["annotations"]["idempotentHint"] = True
             elif td["name"] == "local_http_check":
                 td["inputSchema"]["properties"]["method"]["enum"] = ["GET", "HEAD"]
-                td["annotations"]["readOnlyHint"] = True
-                td["annotations"]["destructiveHint"] = False
                 td["annotations"]["idempotentHint"] = True
             elif td["name"] == "memory_manage":
                 td["inputSchema"]["properties"]["action"]["enum"] = ["search", "get", "stats"]
-                td["annotations"]["readOnlyHint"] = True
-                td["annotations"]["destructiveHint"] = False
                 td["annotations"]["idempotentHint"] = True
             elif td["name"] == "collab_board":
                 td["inputSchema"]["properties"]["action"]["enum"] = ["read", "resume", "threads", "blockers", "leases"]
-                td["annotations"]["readOnlyHint"] = True
-                td["annotations"]["destructiveHint"] = False
                 td["annotations"]["idempotentHint"] = True
     else:
         if eff_allowed:
-            tool_list = list(eff_allowed)
+            tool_list = [t for t in eff_allowed if eff_shell or t != "shell"]
             for td in defs:
                 if td["name"] in ("exec_tool", "job_submit"):
                     td["inputSchema"]["properties"]["tool"]["enum"] = list(tool_list)
         for td in defs:
             if td["name"] == "local_http_check":
                 td["inputSchema"]["properties"]["method"]["enum"] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
-                td["annotations"]["readOnlyHint"] = False
-                td["annotations"]["destructiveHint"] = False
                 td["annotations"]["idempotentHint"] = False
+            elif td["name"] in ("exec_tool", "job_submit") and not eff_shell:
+                enum_list = td["inputSchema"]["properties"]["tool"]["enum"]
+                if "shell" in enum_list:
+                    td["inputSchema"]["properties"]["tool"]["enum"] = [t for t in enum_list if t != "shell"]
         if eff_shell:
             for td in defs:
                 if td["name"] in ("exec_tool", "job_submit"):
@@ -900,6 +1024,21 @@ def build_effective_tool_defs(rt: MCPServerRuntime, state: dict[str, Any]) -> li
     if off_w:
         defs.append(copy.deepcopy(MCP_OFFICE_WRITE_TOOL_DEFINITION))
 
+    for td in defs:
+        spec = TOOL_REGISTRY.get(str(td.get("name") or ""))
+        if spec is None:
+            continue
+        ann = td.setdefault("annotations", {})
+        if eff_ro or spec.access == "read":
+            ann["readOnlyHint"] = True
+            ann["destructiveHint"] = False
+        elif spec.access == "write":
+            ann["readOnlyHint"] = False
+            ann["destructiveHint"] = True
+        else:
+            ann["readOnlyHint"] = False
+            ann["destructiveHint"] = False
+
     if rt.mcp_hub is not None:
         list_fn = getattr(rt.mcp_hub, "list_exposed_tools", None)
         if callable(list_fn):
@@ -926,7 +1065,7 @@ def build_effective_tool_defs(rt: MCPServerRuntime, state: dict[str, Any]) -> li
                 pass
     if cache_key is not None:
         with rt._tools_cache_lock:
-            if len(rt._tools_list_cache) >= 8:
+            if len(rt._tools_list_cache) >= 16:
                 rt._tools_list_cache.clear()
             rt._tools_list_cache[cache_key] = copy.deepcopy(defs)
     return defs

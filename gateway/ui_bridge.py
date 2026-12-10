@@ -35,6 +35,7 @@ from .context import GatewayContext
 from .exec_policy import _find_rg_exec
 from .file_ops import _checkpoint_target_paths, _get_shell_dialect, _spec_collect_hub
 from .jobs_store import _cancel_job_by_id, _db_exec, _ui_get_job_output
+from .oauth_server import normalize_grant_profile
 from .security import (
     DENIED_DIR_NAMES,
     _extract_bearer_token,
@@ -895,24 +896,39 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return blocked
         ttl_sec = 120
         alias = ""
+        max_profile = "inherit"
         raw_body = await request.body()
         if raw_body and raw_body.strip():
             try:
                 body = json.loads(raw_body.decode("utf-8"))
-                if not isinstance(body, dict):
-                    return JSONResponse({"ok": False, "error": "JSON body must be an object"}, status_code=400, headers=_LOCAL_NO_STORE)
-                if "ttl_sec" in body and body["ttl_sec"] is not None:
-                    ttl_sec = max(30, min(300, int(body["ttl_sec"])))
-                if "alias" in body and body["alias"] is not None:
-                    alias = str(body["alias"]).strip()
             except Exception:
                 return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_LOCAL_NO_STORE)
+            if not isinstance(body, dict):
+                return JSONResponse({"ok": False, "error": "JSON body must be an object"}, status_code=400, headers=_LOCAL_NO_STORE)
+            if "ttl_sec" in body and body["ttl_sec"] is not None:
+                try:
+                    ttl_sec = max(30, min(300, int(body["ttl_sec"])))
+                except Exception:
+                    return JSONResponse({"ok": False, "error": "Invalid ttl_sec"}, status_code=400, headers=_LOCAL_NO_STORE)
+            if "alias" in body and body["alias"] is not None:
+                alias = str(body["alias"]).strip()
+            if "max_profile" in body and body["max_profile"] is not None:
+                try:
+                    max_profile = normalize_grant_profile(body["max_profile"], default="inherit", strict=True)
+                except ValueError as exc:
+                    return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
         try:
-            res = await asyncio.to_thread(ctx.oauth_store.create_pairing_code, ttl_sec=ttl_sec, alias=alias)
+            res = await asyncio.to_thread(
+                ctx.oauth_store.create_pairing_code,
+                ttl_sec=ttl_sec,
+                alias=alias,
+                max_profile=max_profile,
+            )
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
+        eff_profile = res.get("max_profile", max_profile)
         mcp_url = _compute_live_mcp_url(ctx)
         audit_event(
             ctx,
@@ -920,7 +936,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             "POST",
             "/_local/api/oauth/pairing-code",
             200,
-            {"ttl_sec": int(res.get("ttl_sec", ttl_sec)), "alias": res.get("alias", "")},
+            {"ttl_sec": int(res.get("ttl_sec", ttl_sec)), "alias": res.get("alias", ""), "max_profile": eff_profile},
         )
         return JSONResponse(
             {
@@ -929,6 +945,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                 "expires_at": res["expires_at"],
                 "ttl_sec": res["ttl_sec"],
                 "alias": res.get("alias", ""),
+                "max_profile": eff_profile,
                 "mcp_url": mcp_url,
             },
             status_code=200,
@@ -1337,6 +1354,69 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
+    async def handle_local_oauth_grant_profile(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        family_id = (request.path_params.get("family_id") or "").strip()
+        if not family_id:
+            return JSONResponse({"ok": False, "error": "Missing family_id"}, status_code=400, headers=_LOCAL_NO_STORE)
+        body, err_resp = await _read_optional_local_json(request, max_bytes=16 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        raw_profile = body.get("max_profile")
+        try:
+            max_profile = normalize_grant_profile(raw_profile, default="", strict=True)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+        if not max_profile:
+            return JSONResponse(
+                {"ok": False, "error": "Missing max_profile. Expected one of: inherit, power, standard, readonly."},
+                status_code=400,
+                headers=_LOCAL_NO_STORE,
+            )
+        try:
+            updated = await asyncio.to_thread(ctx.oauth_store.set_grant_max_profile, family_id, max_profile)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+        if not updated:
+            return JSONResponse(
+                {"ok": False, "error": f"Unknown OAuth grant: {family_id}"},
+                status_code=404,
+                headers=_LOCAL_NO_STORE,
+            )
+        notify_fn = getattr(ctx.notify_hub, "notify_family_tools_changed", None)
+        notified = int(notify_fn(family_id)) if callable(notify_fn) else 0
+        close_fn = getattr(ctx.notify_hub, "close_family", None)
+        closed = int(close_fn(family_id)) if (callable(close_fn) and max_profile == "readonly") else 0
+        oauth_grants = await asyncio.to_thread(ctx.oauth_store.list_grants) if hasattr(ctx.oauth_store, "list_grants") else []
+        audit_event(
+            ctx,
+            "127.0.0.1",
+            "POST",
+            f"/_local/api/oauth/grants/{family_id}/profile",
+            200,
+            {
+                "family_id": family_id,
+                "max_profile": max_profile,
+                "notified_sessions": notified,
+                "closed_sessions": closed,
+            },
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "family_id": family_id,
+                "max_profile": max_profile,
+                "notified_sessions": notified,
+                "closed_sessions": closed,
+                "oauth_grants": oauth_grants,
+            },
+            status_code=200,
+            headers=_LOCAL_NO_STORE,
+        )
+
     async def handle_local_oauth_grant_revoke(request: Request) -> Response:
         blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
@@ -1364,6 +1444,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         Route("/_local/api/runtime-url", handle_local_runtime_url, methods=["POST"]),
         Route("/_local/api/oauth/pairing-code", handle_local_pairing_code, methods=["POST"]),
         Route("/_local/api/oauth/grants/{family_id}/alias", handle_local_oauth_grant_alias, methods=["POST"]),
+        Route("/_local/api/oauth/grants/{family_id}/profile", handle_local_oauth_grant_profile, methods=["POST"]),
         Route("/_local/api/oauth/grants/{family_id}/revoke", handle_local_oauth_grant_revoke, methods=["POST"]),
         Route("/_local/api/hub/presets", handle_local_hub_presets, methods=["GET"]),
         Route("/_local/api/hub/preset", handle_local_hub_preset, methods=["POST"]),
