@@ -95,12 +95,33 @@ class MCPServerRuntime:
         self._tools_list_cache: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
         self._session_clients_lock = threading.Lock()
         self._session_clients: collections.OrderedDict[tuple[str, str], str] = collections.OrderedDict()
+        self._write_sems_lock = threading.Lock()
+        self._write_sems: dict[str, asyncio.Semaphore] = {}
         self._unauth_audit_lock = threading.Lock()
         self._unauth_audit_last: dict[str, float] = {}
         self._unauth_delete_rate_lock = threading.Lock()
         self._unauth_delete_hits: dict[str, collections.deque[float]] = {}
         self._unauth_delete_audit_lock = threading.Lock()
         self._unauth_delete_audit_last: dict[str, float] = {}
+
+    def write_semaphore(self, key: str, limit: int) -> asyncio.Semaphore:
+        """Return the per-session bounded semaphore used to throttle write tools.
+
+        Bounded concurrency (default 2) instead of full serialisation: keeps small
+        writes fast while preventing 4+ concurrent multi-hundred-KB writes from
+        piling onto one transport (which is where cloud clients lose responses).
+        """
+        safe_limit = max(1, int(limit))
+        with self._write_sems_lock:
+            sem = self._write_sems.get(key)
+            if sem is None:
+                sem = asyncio.Semaphore(safe_limit)
+                self._write_sems[key] = sem
+                if len(self._write_sems) > 1024:
+                    idle = [k for k, s in self._write_sems.items() if s._value >= safe_limit]
+                    for k in idle:
+                        self._write_sems.pop(k, None)
+            return sem
 
     def on_hub_tools_changed(self) -> int:
         with self._tools_cache_lock:

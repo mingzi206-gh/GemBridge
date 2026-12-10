@@ -6,6 +6,7 @@ import asyncio
 import collections
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -41,6 +42,33 @@ _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SERVER_ISSUED_SESSION_ID_RE = re.compile(r"^lagk_mcp_[0-9a-f]{24,32}$")
 _SAFE_CLIENT_HDR_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 MAX_SESSION_CLIENT_NAMES = 256
+
+# Write-tool concurrency gate.
+# Cloud MCP clients (Gemini) fan out several multi-hundred-KB files_write calls at
+# once; when 4+ of them share one transport some responses never come back and the
+# client aborts the whole turn. Cap concurrent writes per session instead of
+# serialising everything: small writes stay fast, the pile-up disappears.
+WRITE_TOOL_NAMES = frozenset({"files_write", "files_patch", "files_move", "files_delete"})
+
+
+def _env_int(name: str, default: int, floor: int = 1) -> int:
+    try:
+        return max(floor, int(str(os.environ.get(name, "") or default).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+MAX_CONCURRENT_WRITES = _env_int("TASK_GATEWAY_MAX_CONCURRENT_WRITES", 2)
+
+
+def _env_float(name: str, default: float, floor: float = 1.0) -> float:
+    try:
+        return max(floor, float(str(os.environ.get(name, "") or default).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+WRITE_QUEUE_TIMEOUT_S = _env_float("TASK_GATEWAY_WRITE_QUEUE_TIMEOUT", 30.0)
 
 
 class MCPNotificationHub:
@@ -427,6 +455,71 @@ def audit_unauth_delete_noop(rt: MCPServerRuntime, ip: str, *, endpoint_path: st
     rt.audit_event(ip, "DELETE", endpoint_path, 204, {"unauth_teardown": True, "closed_streams": 0})
 
 
+def _write_tool_name(payload: Any) -> str:
+    """Return the tools/call tool name when it is a write tool, else ''."""
+    if not isinstance(payload, dict) or payload.get("method") != "tools/call":
+        return ""
+    params = payload.get("params")
+    if not isinstance(params, dict):
+        return ""
+    name = params.get("name")
+    if isinstance(name, str) and name in WRITE_TOOL_NAMES:
+        return name
+    return ""
+
+
+async def call_jsonrpc_with_write_gate(
+    rt: "MCPServerRuntime",
+    request: Request,
+    payload: Any,
+    *,
+    session_key: str,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Run a JSON-RPC message, bounding concurrent write tools per session.
+
+    Behaviour is unchanged for reads, discovery and non-write tools. For write
+    tools we hold a per-session slot (default 2) and give up after
+    WRITE_QUEUE_TIMEOUT_S with an explicit JSON-RPC error instead of hanging the
+    client until its own transport timeout fires.
+    """
+    tool_name = _write_tool_name(payload)
+    if not tool_name:
+        return await handle_jsonrpc_message(rt, request, payload)
+
+    sem = rt.write_semaphore(session_key or "anonymous", MAX_CONCURRENT_WRITES)
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=WRITE_QUEUE_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        rt.audit_event(
+            rt.client_ip(request),
+            "POST",
+            _mcp_endpoint_path(request),
+            429,
+            {"reason": "write_queue_timeout", "tool": tool_name, "limit": MAX_CONCURRENT_WRITES},
+        )
+        req_id = payload.get("id") if isinstance(payload, dict) else None
+        return (
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32002,
+                    "message": (
+                        f"Gateway busy: {tool_name} waited {WRITE_QUEUE_TIMEOUT_S:.0f}s "
+                        f"for a write slot ({MAX_CONCURRENT_WRITES} concurrent writes per session). "
+                        "Retry this call, or send write calls sequentially."
+                    ),
+                },
+            },
+            None,
+            None,
+        )
+    try:
+        return await handle_jsonrpc_message(rt, request, payload)
+    finally:
+        sem.release()
+
+
 async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
     ep_path = _mcp_endpoint_path(request)
     # Unauthenticated discovery probes (missing Authorization header) return 401 + RFC 9728
@@ -477,6 +570,7 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
     out_headers.update(_cors_headers(request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS"))
     raw_sid = request.headers.get("mcp-session-id", "").strip()
     existing_sid = raw_sid if _SAFE_SESSION_ID_RE.match(raw_sid) else ""
+    session_key = f"sid:{existing_sid}" if existing_sid else f"ip:{ip}"
 
     if isinstance(payload, list):
         if not payload or len(payload) > 20:
@@ -491,7 +585,9 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         neg_ver_batch: str | None = None
         try:
             for item in payload:
-                resp_obj, new_sid, neg_ver = await handle_jsonrpc_message(rt, request, item)
+                resp_obj, new_sid, neg_ver = await call_jsonrpc_with_write_gate(
+                    rt, request, item, session_key=session_key
+                )
                 if new_sid:
                     out_headers["Mcp-Session-Id"] = new_sid
                 if neg_ver:
@@ -558,7 +654,9 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         shutdown_event = rt.shutdown_event
 
         async def _sse_progress_stream():
-            task = asyncio.create_task(handle_jsonrpc_message(rt, request, payload))
+            task = asyncio.create_task(
+                call_jsonrpc_with_write_gate(rt, request, payload, session_key=session_key)
+            )
             step = 0
             try:
                 while not task.done():
@@ -627,7 +725,9 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         )
 
     try:
-        resp_obj, new_sid, neg_ver = await handle_jsonrpc_message(rt, request, payload)
+        resp_obj, new_sid, neg_ver = await call_jsonrpc_with_write_gate(
+            rt, request, payload, session_key=session_key
+        )
     except Exception as exc:
         log.exception("Unhandled error in MCP request method=%s", method_name)
         rt.audit_event(ip, "POST", ep_path, 500, {"method": str(method_name)[:64], "error": type(exc).__name__})
