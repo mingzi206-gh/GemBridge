@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **AI/ML API vision quick template**: `/ui` -> **Image vision fallback** -> **Configure...** gains an **AI/ML API** button that fills the existing `openai` compatible backend with `https://api.aimlapi.com/v1` and the vision-capable `openai/gpt-4o-mini`. No backend changes; vision fallback stays OFF by default and existing configurations are untouched.
+
 ## [0.10.0] - 2026-12-10
 
 ### Added

@@ -127,7 +127,7 @@ GemBridge 可以把你本机已装的 `stdio` MCP 服务统一聚合并通过同
 
 **目前 Gemini 网页端（`gemini.google.com`）会在自定义 MCP 工具返回进入模型上下文前静默剥离非文本的 `ImageContent` 图片块。** GemBridge 在保留标准 `ImageContent`（待 Google 上游放开后自动无缝生效）的同时，内置了纯 Python 标准库、零新增依赖的兜底方案：
 
-1. **内置可选视觉代看（推荐，自动看清画面/颜色/布局）**：默认关闭（`TASK_GATEWAY_VISION_PROVIDER=off`，零外发流量）。打开 `http://127.0.0.1:8787/ui` → **「工作区与权限」** → **「图片视觉兜底」** → **「配置...」**（或在 `gateway.env` 配置 `TASK_GATEWAY_VISION_*`），可一键接入本机 **Ollama / LM Studio**（OpenAI 兼容接口）或云端 **Gemini REST API**（`gemini-2.5-flash`）。开启后，`files_read_image` 会自动在文本块中附带 `vision_description`（并支持自定义 `question` 提问），让 Gemini 网页端直接“看懂”本机图片；API Key 仅存本机 `gateway.env` 且全程自动脱敏、永不回显。
+1. **内置可选视觉代看（推荐，自动看清画面/颜色/布局）**：默认关闭（`TASK_GATEWAY_VISION_PROVIDER=off`，零外发流量）。打开 `http://127.0.0.1:8787/ui` → **「工作区与权限」** → **「图片视觉兜底」** → **「配置...」**（或在 `gateway.env` 配置 `TASK_GATEWAY_VISION_*`），可一键接入本机 **Ollama / LM Studio**（OpenAI 兼容接口）或云端 **Gemini REST API**（`gemini-2.5-flash`）；**AI/ML API** 快速模板会用同一个 OpenAI 兼容后端填入 `https://api.aimlapi.com/v1` 与 `openai/gpt-4o-mini`。开启后，`files_read_image` 会自动在文本块中附带 `vision_description`（并支持自定义 `question` 提问），让 Gemini 网页端直接“看懂”本机图片；API Key 仅存本机 `gateway.env` 且全程自动脱敏、永不回显。
 2. **内置零密钥系统离线 OCR**：调用 `files_read_image` 时传入 `ocr=true`（或在 `/ui` 将视觉后端设为 **系统原生离线 OCR**），无需 API Key、零联网即可调用系统原生 OCR（Windows 10/11 `Windows.Media.Ocr`、macOS Apple `Vision`、Linux `tesseract`）提取截图里的文字与报错信息。
 3. **日常交互排错（零配置）**：直接把本地截图复制粘贴或拖拽进 Gemini 网页端输入框（走原生多模态附件通道），代码检索、修改与测试继续交给 GemBridge。
 4. **外挂独立视觉 MCP**：也可按需在 `/ui` → **「MCP 聚合」** → **`+ 手动添加`** → **「粘贴 JSON / JSONC」** 中挂载 [`mcp-vision-bridge`](https://github.com/KuaaMU/mcp-vision-bridge)（建议设置 `VISION_NO_SYNC: "1"`）。

@@ -383,6 +383,7 @@ function applyStaticLabels() {
   setText("vdlg-preset-ollama", L.vdlgPresetOllama);
   setText("vdlg-preset-lmstudio", L.vdlgPresetLmStudio);
   setText("vdlg-preset-gemini", L.vdlgPresetGemini);
+  setText("vdlg-preset-aimlapi", L.vdlgPresetAimlapi);
   setText("vdlg-preset-ocr", L.vdlgPresetOcr);
   setText("vdlg-provider-lbl", L.vdlgProviderLbl);
   setText("vdlg-opt-off", L.vdlgOptOff);
@@ -3186,6 +3187,10 @@ document.addEventListener("click", async (ev) => {
         if (provEl) provEl.value = "gemini";
         if (urlEl) urlEl.value = "https://generativelanguage.googleapis.com/v1beta";
         if (modelEl) modelEl.value = "gemini-2.5-flash";
+      } else if (vp === "aimlapi") {
+        if (provEl) provEl.value = "openai";
+        if (urlEl) urlEl.value = "https://api.aimlapi.com/v1";
+        if (modelEl) modelEl.value = "openai/gpt-4o-mini";
       } else if (vp === "ocr") {
         if (provEl) provEl.value = "ocr";
       }

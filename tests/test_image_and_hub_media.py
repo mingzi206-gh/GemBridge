@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+import email.message
 import io
 import json
 import os
@@ -17,7 +18,9 @@ import tempfile
 import unittest
 from unittest import mock
 import urllib.error
+import urllib.parse
 import urllib.request
+import urllib.response
 from typing import Any
 
 from starlette.applications import Starlette
@@ -494,6 +497,94 @@ class TestImageDimensionsAndHubMedia(unittest.TestCase):
         self.assertIn("vision_error", res_err)
         self.assertNotIn(fake_gem_key, res_err["vision_error"])
         self.assertIn("[REDACTED_SECRET]", res_err["vision_error"])
+
+    def test_aimlapi_vision_preset_targets_exact_host_and_blocks_redirect_key_leak(self) -> None:
+        # 1. /ui quick template is wired in HTML, app.js and both i18n locales
+        ui_dir = Path(__file__).resolve().parent.parent / "gateway" / "ui_assets"
+        html = (ui_dir / "console.html").read_text(encoding="utf-8")
+        i18n = (ui_dir / "i18n.js").read_text(encoding="utf-8")
+        app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="vdlg-preset-aimlapi" data-action="vision-preset" data-vp="aimlapi"', html)
+        self.assertEqual(i18n.count('vdlgPresetAimlapi: "AI/ML API"'), 2)
+        self.assertIn('setText("vdlg-preset-aimlapi", L.vdlgPresetAimlapi);', app_js)
+        m = re.search(
+            r'vp === "aimlapi"\) \{\s*'
+            r'if \(provEl\) provEl\.value = "([^"]+)";\s*'
+            r'if \(urlEl\) urlEl\.value = "([^"]+)";\s*'
+            r'if \(modelEl\) modelEl\.value = "([^"]+)";',
+            app_js,
+        )
+        self.assertIsNotNone(m, "AI/ML API vision preset missing in app.js")
+        assert m is not None
+        provider, base_url, model = m.group(1), m.group(2), m.group(3)
+        self.assertEqual(provider, "openai")
+        self.assertEqual(base_url, "https://api.aimlapi.com/v1")
+        self.assertEqual(model, "openai/gpt-4o-mini")
+        # Template values pass the same strict validators the /ui save path uses
+        self.assertEqual(vision_bridge.normalize_vision_provider(provider, strict=True), "openai")
+        self.assertEqual(vision_bridge.validate_vision_base_url(base_url, strict=True), base_url)
+        self.assertEqual(vision_bridge.validate_vision_model(model, strict=True), model)
+
+        fake_key = "sk-" + secrets.token_hex(16)
+        b64_png = base64.b64encode(_make_png(64, 48)).decode("ascii")
+        seen: list[tuple[str, str | None]] = []
+
+        def _make_handler(redirect_to: str | None) -> urllib.request.BaseHandler:
+            class _Handler(urllib.request.BaseHandler):
+                handler_order = 100  # run before the default HTTPSHandler, no real network
+
+                def https_open(self, req: Any) -> Any:
+                    seen.append((req.full_url, req.get_header("Authorization")))
+                    host = urllib.parse.urlsplit(req.full_url).hostname
+                    if host == "api.aimlapi.com" and redirect_to:
+                        hdrs = email.message.Message()
+                        hdrs["Location"] = redirect_to
+                        resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, 302)
+                        resp.msg = "Found"
+                        return resp
+                    body = json.dumps({"choices": [{"message": {"content": "A red square."}}]}).encode("utf-8")
+                    hdrs = email.message.Message()
+                    hdrs["Content-Type"] = "application/json"
+                    resp = urllib.response.addinfourl(io.BytesIO(body), hdrs, req.full_url, 200)
+                    resp.msg = "OK"
+                    return resp
+
+            return _Handler()
+
+        # 2. Key goes as Bearer header to exactly api.aimlapi.com/v1/chat/completions
+        ok_opener = urllib.request.build_opener(vision_bridge._NoRedirectHandler(), _make_handler(None))
+        res_ok = vision_bridge.analyze_image_fallback(
+            image_path=Path("sample.png"),
+            mime="image/png",
+            b64=b64_png,
+            provider=provider,
+            base_url=base_url,
+            model=model,
+            api_key=fake_key,
+            opener=ok_opener,
+        )
+        self.assertIn("A red square.", res_ok.get("vision_description", ""), res_ok)
+        self.assertEqual(seen, [("https://api.aimlapi.com/v1/chat/completions", f"Bearer {fake_key}")])
+        self.assertNotIn(fake_key, seen[0][0])
+
+        # 3. A redirect to a foreign host is refused: the key never reaches it
+        seen.clear()
+        redir_opener = urllib.request.build_opener(
+            vision_bridge._NoRedirectHandler(), _make_handler("https://api.aimlapi.com.evil.example/v1/chat/completions")
+        )
+        res_redir = vision_bridge.analyze_image_fallback(
+            image_path=Path("sample.png"),
+            mime="image/png",
+            b64=b64_png,
+            provider=provider,
+            base_url=base_url,
+            model=model,
+            api_key=fake_key,
+            opener=redir_opener,
+        )
+        self.assertIn("vision_error", res_redir)
+        self.assertNotIn(fake_key, json.dumps(res_redir))
+        self.assertEqual([urllib.parse.urlsplit(u).hostname for u, _ in seen], ["api.aimlapi.com"])
 
     def test_mcp_files_read_image_vision_ocr_and_ui_config_secret_isolation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gb_vis_e2e_") as td:
