@@ -43,12 +43,20 @@ if __package__ in (None, ""):
     from gateway import config as cfg
     from gateway import doctor
     from gateway import mcp_server
+    from gateway import mesh_detect
+    from gateway import mesh_security
+    from gateway import node_agent
+    from gateway import node_registry
     from gateway import service as svc
 else:
     from . import __version__ as _PKG_VERSION
     from . import config as cfg
     from . import doctor
     from . import mcp_server
+    from . import mesh_detect
+    from . import mesh_security
+    from . import node_agent
+    from . import node_registry
     from . import service as svc
 
 IS_WIN = sys.platform == "win32"
@@ -891,6 +899,299 @@ def _run_pair(args: argparse.Namespace) -> int:
     return 0
 
 
+def _local_hub_api_call(
+    home_dir: Path,
+    port_override: int,
+    method: str,
+    path: str,
+    payload: dict | None = None,
+) -> tuple[bool, int, dict]:
+    env_file = home_dir / "gateway.env"
+    if not env_file.is_file():
+        return False, 0, {}
+    env_map = cfg.parse_env_file(env_file)
+    port = _resolve_port(port_override, env_map)
+    token = env_map.get("TASK_GATEWAY_TOKEN", "").strip()
+    ok_tok, _ = cfg.validate_gateway_token(token)
+    if not ok_tok:
+        return False, 0, {}
+    url = f"http://127.0.0.1:{port}{path}"
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {"Authorization": f"Bearer {token}"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with _LOOPBACK_OPENER.open(req, timeout=5.0) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return True, int(resp.status), json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw)
+        except Exception:
+            body = {"ok": False, "error": raw[:200]}
+        return True, int(exc.code), body
+    except Exception:
+        return False, 0, {}
+
+
+def _run_node(args: argparse.Namespace) -> int:
+    action = getattr(args, "node_action", "") or ""
+    home_dir = Path(args.home).expanduser().resolve() if getattr(args, "home", "") else cfg.resolve_home()
+    port_ov = int(getattr(args, "port", 0) or 0)
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "pair":
+        try:
+            nid = mesh_security.validate_remote_node_id(args.node_id)
+        except mesh_security.NodeValidationError as exc:
+            sys.stderr.write(f"[ERROR] {exc}\n")
+            return 2
+        payload = {"node_id": nid, "alias": getattr(args, "alias", "") or nid, "ttl_sec": int(getattr(args, "ttl", 120) or 120)}
+        reached, st, data = _local_hub_api_call(home_dir, port_ov, "POST", "/_local/api/nodes/pair", payload)
+        if reached:
+            if st >= 400 or not data.get("ok"):
+                sys.stderr.write(f"[ERROR] Hub node pair failed (HTTP {st}): {data.get('error', '')}\n")
+                return 1
+        else:
+            reg = node_registry.NodeRegistry(home_dir / "state" / "nodes.db")
+            try:
+                data = {"ok": True, **reg.create_join_code(nid, alias=payload["alias"], ttl_sec=payload["ttl_sec"])}
+            finally:
+                reg.close()
+        if as_json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return 0
+        print("=" * 64)
+        print("  GemBridge Edge Node Pairing Code (128-bit, single-use)")
+        print("-" * 64)
+        print(f"  Node ID   : {data.get('node_id')}")
+        print(f"  Alias     : {data.get('alias')}")
+        print(f"  Join Code : {data.get('code')}")
+        print(f"  TTL       : {data.get('ttl_sec', 120)}s (auto-revoked after 5 wrong guesses)")
+        print("=" * 64)
+        return 0
+
+    if action == "join":
+        state_store = node_agent.EdgeStateStore(home_dir / "state" / "edge_state.db")
+        env_map = cfg.parse_env_file(home_dir / "gateway.env") if (home_dir / "gateway.env").is_file() else {}
+        trusted_cidrs = mesh_security.parse_trusted_mesh_cidrs(
+            os.environ.get("GEMBRIDGE_TRUSTED_MESH_CIDRS") or env_map.get("GEMBRIDGE_TRUSTED_MESH_CIDRS") or None
+        )
+        try:
+            res = node_agent.join_hub(
+                hub_url=args.hub_url,
+                code=args.code,
+                state_store=state_store,
+                mesh_mode=getattr(args, "mesh", "auto") or "auto",
+                mesh_iface=getattr(args, "mesh_iface", "") or "",
+                mesh_port=int(getattr(args, "mesh_port", node_agent.DEFAULT_MESH_PORT) or node_agent.DEFAULT_MESH_PORT),
+                profile=getattr(args, "profile", "power") or "power",
+                allow_insecure_hub_http=bool(getattr(args, "allow_insecure_hub_http", False)),
+                trusted_cidrs=trusted_cidrs,
+            )
+        except Exception as exc:
+            sys.stderr.write(f"[ERROR] {exc}\n")
+            return 1
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        print(f"[OK] Enrolled Edge node '{res['node_id']}' with Hub {res['hub_url']} (lease_epoch={res['lease_epoch']})")
+        if res.get("mesh_endpoints"):
+            print(f"     Advertised overlay endpoints: {', '.join(res['mesh_endpoints'])}")
+        print("     Start this Edge node with: gembridge node up")
+        return 0
+
+    if action == "list":
+        reached, st, data = _local_hub_api_call(home_dir, port_ov, "GET", "/_local/api/nodes")
+        if reached and st == 200 and isinstance(data.get("nodes"), list):
+            nodes = data["nodes"]
+        else:
+            reg = node_registry.NodeRegistry(home_dir / "state" / "nodes.db")
+            try:
+                nodes = reg.list_nodes(include_revoked=False)
+            finally:
+                reg.close()
+        if as_json:
+            print(json.dumps({"ok": True, "nodes": nodes}, ensure_ascii=False, indent=2))
+            return 0
+        if not nodes:
+            print("No remote Edge nodes registered.")
+            return 0
+        for n in nodes:
+            rtt = f"{n['probe_rtt_ms']}ms" if n.get("probe_rtt_ms") is not None else "-"
+            print(
+                f"  {n['node_id']:<18} status={n.get('status','offline'):<12} "
+                f"transport={n.get('active_transport','reverse_sse'):<12} "
+                f"profile={n.get('profile','power'):<8} rtt={rtt}"
+            )
+        return 0
+
+    if action == "revoke":
+        try:
+            nid = mesh_security.validate_remote_node_id(args.node_id)
+        except mesh_security.NodeValidationError as exc:
+            sys.stderr.write(f"[ERROR] {exc}\n")
+            return 2
+        reached, st, data = _local_hub_api_call(home_dir, port_ov, "POST", f"/_local/api/nodes/{nid}/revoke", {})
+        if reached:
+            ok = st == 200 and bool(data.get("ok"))
+        else:
+            reg = node_registry.NodeRegistry(home_dir / "state" / "nodes.db")
+            try:
+                ok = reg.revoke_node(nid)
+            finally:
+                reg.close()
+            data = {"ok": ok, "node_id": nid}
+        if not ok:
+            sys.stderr.write(f"[ERROR] Could not revoke node '{nid}'\n")
+            return 1
+        if as_json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return 0
+        print(f"[OK] Revoked node '{nid}' (keys cleared and stream evicted).")
+        return 0
+
+    if action == "probe":
+        target_nid = (getattr(args, "node_id", "") or "").strip()
+        if target_nid:
+            try:
+                nid = mesh_security.validate_remote_node_id(target_nid)
+            except mesh_security.NodeValidationError as exc:
+                sys.stderr.write(f"[ERROR] {exc}\n")
+                return 2
+            reached, st, data = _local_hub_api_call(home_dir, port_ov, "POST", f"/_local/api/nodes/{nid}/probe", {})
+            if not reached:
+                sys.stderr.write("[ERROR] Hub is not running locally; start it with 'gembridge up' first.\n")
+                return 1
+            if as_json:
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+            else:
+                print(f"[PROBE] {nid}: {json.dumps(data, ensure_ascii=False)}")
+            return 0 if (st == 200 and data.get("ok")) else 1
+
+        cands = mesh_detect.detect_mesh_candidates(
+            getattr(args, "mesh", "auto") or "auto",
+            explicit_iface=getattr(args, "mesh_iface", "") or "",
+        )
+        out_cands = [
+            {"ip": c.ip, "provider": c.provider, "iface": c.iface, "priority": c.priority}
+            for c in cands
+        ]
+        if as_json:
+            print(json.dumps({"ok": True, "candidates": out_cands}, ensure_ascii=False, indent=2))
+            return 0
+        if not out_cands:
+            print("No encrypted overlay interfaces detected (will use reverse_sse fallback).")
+            return 0
+        for c in out_cands:
+            print(f"  [{c['provider']}] {c['ip']} (iface={c['iface']})")
+        return 0
+
+    if action == "up":
+        import asyncio as _asyncio
+        import uvicorn as _uvicorn
+        from . import task_gateway as _tg
+
+        state_store = node_agent.EdgeStateStore(home_dir / "state" / "edge_state.db")
+        st_cfg = state_store.load()
+        if not st_cfg.get("node_id") or not st_cfg.get("master_secret") or not st_cfg.get("hub_url"):
+            sys.stderr.write("[ERROR] Edge node is not enrolled yet. Run 'gembridge node join <hub_url> --code <CODE>' first.\n")
+            return 1
+
+        env_file = home_dir / "gateway.env"
+        if not env_file.is_file():
+            home_dir.mkdir(parents=True, exist_ok=True)
+            cfg.tighten_file_acl(home_dir, is_dir=True)
+            boot_ws = str(Path(args.workspace).expanduser().resolve()) if getattr(args, "workspace", "") else str(Path.cwd().resolve())
+            cfg.upsert_env_values(
+                env_file,
+                {
+                    "TASK_GATEWAY_TOKEN": secrets.token_hex(32),
+                    "TASK_GATEWAY_WORKSPACE_ROOT": boot_ws,
+                    "TASK_GATEWAY_PORT": str(port_ov or 8787),
+                },
+            )
+
+        allow_insecure = bool(getattr(args, "allow_insecure_hub_http", False) or st_cfg.get("allow_insecure_hub_http"))
+        env_overrides: dict[str, str] = {}
+        if getattr(args, "workspace", ""):
+            env_overrides["TASK_GATEWAY_WORKSPACE_ROOT"] = str(Path(args.workspace).expanduser().resolve())
+        if port_ov:
+            env_overrides["TASK_GATEWAY_PORT"] = str(port_ov)
+        if getattr(args, "read_only", False):
+            env_overrides["TASK_GATEWAY_SECURITY_PROFILE"] = "readonly"
+        elif getattr(args, "standard", False):
+            env_overrides["TASK_GATEWAY_SECURITY_PROFILE"] = "standard"
+
+        local_app = _tg.create_app(home_dir=home_dir, env_overrides=env_overrides or None)
+        ctx = local_app.state.ctx
+        handlers = local_app.state.mcp_handlers
+        edge_rt = node_agent.EdgeRuntime(ctx, handlers, state_store=state_store)
+        ctx.edge_runtime = edge_rt
+
+        try:
+            mesh_security.validate_edge_hub_url(
+                st_cfg["hub_url"],
+                allow_insecure_hub_http=allow_insecure,
+                trusted_cidrs=ctx.trusted_mesh_cidrs,
+            )
+        except mesh_security.NodeValidationError as exc:
+            sys.stderr.write(f"[ERROR] {exc}\n")
+            return 1
+
+        mesh_mode = getattr(args, "mesh", "") or st_cfg.get("mesh_mode") or "auto"
+        mesh_iface = getattr(args, "mesh_iface", "") or ""
+        mesh_port = int(getattr(args, "mesh_port", 0) or st_cfg.get("mesh_port") or node_agent.DEFAULT_MESH_PORT)
+
+        async def _serve_edge() -> None:
+            loop = _asyncio.get_running_loop()
+            mesh_srv = node_agent.ResilientMeshServer(
+                edge_rt,
+                mesh_mode=mesh_mode,
+                mesh_iface=mesh_iface,
+                mesh_port=mesh_port,
+            )
+            sse_cli = node_agent.ReverseSseClient(
+                edge_rt,
+                hub_url=st_cfg["hub_url"],
+                allow_insecure_hub_http=allow_insecure,
+                loop=loop,
+            )
+            await mesh_srv.start_background()
+            sse_cli.start(loop=loop)
+            local_cfg = _uvicorn.Config(
+                local_app,
+                host="127.0.0.1",
+                port=ctx.bind_port,
+                log_level="warning",
+                access_log=False,
+                limit_concurrency=ctx.limit_concurrency,
+                timeout_keep_alive=30,
+                timeout_graceful_shutdown=5,
+            )
+            local_srv = _uvicorn.Server(local_cfg)
+            print(
+                f"[GemBridge Edge] node_id={st_cfg['node_id']} local_ui=http://127.0.0.1:{ctx.bind_port}/ui "
+                f"hub={st_cfg['hub_url']} mesh={mesh_mode}:{mesh_port}"
+            )
+            try:
+                await local_srv.serve()
+            finally:
+                sse_cli.stop()
+                await mesh_srv.stop()
+
+        try:
+            _asyncio.run(_serve_edge())
+        except KeyboardInterrupt:
+            pass
+        return 0
+
+    sys.stderr.write("[ERROR] Usage: gembridge node {pair, join, up, list, revoke, probe}\n")
+    return 2
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gembridge", description="GemBridge unified CLI")
     parser.add_argument("-V", "--version", action="version", version=f"gembridge {_PKG_VERSION}")
@@ -934,6 +1235,58 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_tok = sub.add_parser("token", help="Copy TASK_GATEWAY_TOKEN to clipboard without printing it")
     p_tok.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
+
+    p_node = sub.add_parser("node", help="Manage multi-device Edge nodes (pair, join, up, list, revoke, probe)")
+    node_sub = p_node.add_subparsers(dest="node_action")
+
+    pn_pair = node_sub.add_parser("pair", help="Mint a 128-bit single-use join code on Hub for an Edge node")
+    pn_pair.add_argument("node_id", help="Strict node_id (^[a-z0-9][a-z0-9-]{0,31}$; not local/all/*)")
+    pn_pair.add_argument("--alias", default="", help="Optional display alias")
+    pn_pair.add_argument("--ttl", type=int, default=120, help="Code TTL in seconds (default 120)")
+    pn_pair.add_argument("--home", default="", help="Control-plane home dir")
+    pn_pair.add_argument("--port", type=int, default=0, help="Local Hub port override")
+    pn_pair.add_argument("--json", action="store_true", help="Output JSON")
+
+    pn_join = node_sub.add_parser("join", help="Enroll this Edge machine against a Hub using a join code")
+    pn_join.add_argument("hub_url", help="Hub HTTPS URL (or http:// with --allow-insecure-hub-http on loopback/overlay)")
+    pn_join.add_argument("--code", required=True, help="128-bit single-use join code from 'gembridge node pair'")
+    pn_join.add_argument("--mesh", default="auto", help="Overlay mode: auto|easytier|tailscale|wireguard|<iface>|<ip>|off")
+    pn_join.add_argument("--mesh-iface", default="", help="Explicit overlay interface name")
+    pn_join.add_argument("--mesh-port", type=int, default=node_agent.DEFAULT_MESH_PORT, help="Edge overlay HTTP port (default 8788)")
+    pn_join.add_argument("--profile", choices=("power", "standard", "readonly"), default="power", help="Edge security profile")
+    pn_join.add_argument("--allow-insecure-hub-http", action="store_true", help="Allow http:// Hub URL strictly on loopback or trusted overlay CIDRs")
+    pn_join.add_argument("--home", default="", help="Edge home dir")
+    pn_join.add_argument("--json", action="store_true", help="Output JSON")
+
+    pn_up = node_sub.add_parser("up", help="Start this enrolled Edge node (127.0.0.1 /ui + overlay Mesh + Reverse SSE)")
+    pn_up.add_argument("--workspace", default="", help="Workspace folder override")
+    pn_up.add_argument("--home", default="", help="Edge home dir")
+    pn_up.add_argument("--port", type=int, default=0, help="Local 127.0.0.1 port override")
+    pn_up.add_argument("--mesh", default="", help="Overlay mode override")
+    pn_up.add_argument("--mesh-iface", default="", help="Explicit overlay interface name")
+    pn_up.add_argument("--mesh-port", type=int, default=0, help="Edge overlay HTTP port override")
+    pn_up.add_argument("--allow-insecure-hub-http", action="store_true", help="Allow http:// Hub URL on loopback/overlay")
+    pn_up.add_argument("--standard", action="store_true", help="Run Edge in Standard profile")
+    pn_up.add_argument("--read-only", action="store_true", help="Run Edge in Read-Only profile")
+
+    pn_list = node_sub.add_parser("list", help="List registered remote Edge nodes on Hub")
+    pn_list.add_argument("--home", default="", help="Hub home dir")
+    pn_list.add_argument("--port", type=int, default=0, help="Local Hub port override")
+    pn_list.add_argument("--json", action="store_true", help="Output JSON")
+
+    pn_rev = node_sub.add_parser("revoke", help="Revoke a remote Edge node on Hub")
+    pn_rev.add_argument("node_id", help="Node ID to revoke")
+    pn_rev.add_argument("--home", default="", help="Hub home dir")
+    pn_rev.add_argument("--port", type=int, default=0, help="Local Hub port override")
+    pn_rev.add_argument("--json", action="store_true", help="Output JSON")
+
+    pn_probe = node_sub.add_parser("probe", help="Probe local overlay NICs or trigger Hub mesh probe for a node")
+    pn_probe.add_argument("node_id", nargs="?", default="", help="Optional remote node_id to probe from Hub")
+    pn_probe.add_argument("--mesh", default="auto", help="Local overlay detection mode when node_id is omitted")
+    pn_probe.add_argument("--mesh-iface", default="", help="Explicit overlay interface name")
+    pn_probe.add_argument("--home", default="", help="Home dir")
+    pn_probe.add_argument("--port", type=int, default=0, help="Local Hub port override")
+    pn_probe.add_argument("--json", action="store_true", help="Output JSON")
 
     for passthrough in ("init", "verify", "status", "stop", "restart", "rotate-token"):
         p_pt = sub.add_parser(passthrough, help=f"Delegate to GemBridge {passthrough}", add_help=False)
@@ -1016,6 +1369,8 @@ def main(argv: list[str] | None = None) -> None:
             f"[ERROR] Clipboard utility not available. Open http://127.0.0.1:{port}/ui, "
             f"use 'gembridge pair', or read {env_file} privately."
         )
+    if args.cmd == "node":
+        sys.exit(_run_node(args))
 
     parser.print_help()
     sys.exit(0)

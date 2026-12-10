@@ -61,6 +61,7 @@ gembridge up --workspace /path/to/your/code --read-only # 只读审计模式（1
 | `gembridge rotate-token` | 原子轮换 64-hex `TASK_GATEWAY_TOKEN` 并重新收紧文件权限 |
 | `gembridge doctor` | 运行内置环境、权限 ACL、工作区护栏、隧道与数据库自检（支持 `--json`、`--live`） |
 | `gembridge service` | 管理本机后台常驻服务：`install`、`uninstall`、`status`、`render`（支持 Windows 计划任务、Linux `systemd --user`、macOS `launchd`；安装需使用 `pip install` 或 `uv tool install`，不支持临时 `uvx` 缓存路径） |
+| `gembridge node` | 管理多设备网格节点（`M:1:N`）：`pair`、`join`、`up`、`list`、`revoke`、`probe`（优先复用 EasyTier / Tailscale / WireGuard 内网 `direct_mesh` P2P 直连，支持零新增依赖 `reverse_sse` 跨网兜底） |
 
 ### 或交给 AI 编程助手安装
 

@@ -29,6 +29,7 @@ from . import code_tools
 from . import config as cfg
 from . import mcp_hub
 from . import mcp_server
+from . import mesh_security
 from . import runtime_extras
 from . import vision_bridge
 
@@ -366,6 +367,21 @@ class GatewayContext:
     search_engine_pref: str = "auto"
     env_passthrough_keys: set[str] = field(default_factory=set)
 
+    # Multi-device mesh security & state (Phase 1A/1B)
+    nodes_db: Path | None = None
+    edge_state_db: Path | None = None
+    node_registry: Any = None
+    node_broker: Any = None
+    static_token_allowed_nodes: tuple[str, ...] = ("local",)
+    static_token_global_write: bool = False
+    static_token_wildcard_warning: bool = False
+    trusted_mesh_cidrs: tuple[Any, ...] = field(
+        default_factory=lambda: mesh_security.parse_trusted_mesh_cidrs(None)
+    )
+    node_reconnect_grace_sec: float = 20.0
+    remote_mcp_hub_allowlist: frozenset[str] = field(default_factory=frozenset)
+    remote_rpc_paused: bool = False
+
     max_batch_read_items: int = MAX_BATCH_READ_ITEMS
     max_batch_read_total_lines: int = MAX_BATCH_READ_TOTAL_LINES
     max_outline_file_bytes: int = MAX_OUTLINE_FILE_BYTES
@@ -644,6 +660,8 @@ def init_context(
     from . import file_ops
     from . import jobs_store
     from . import memory_store
+    from . import node_registry
+    from . import node_router
 
     explicit_home = home_dir is not None
     resolved_home = (
@@ -665,6 +683,8 @@ def init_context(
     oauth_db = state_dir / "oauth.db"
     memory_db = state_dir / "memory.db"
     collab_db = state_dir / "collab.db"
+    nodes_db = state_dir / "nodes.db"
+    edge_state_db = state_dir / "edge_state.db"
     audit_log = log_dir / "task_gateway_audit.jsonl"
 
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -793,6 +813,31 @@ def init_context(
     oauth_store = mcp_server.OAuthStore(oauth_db, runtime.get_api_token())
     notify_hub = mcp_server.MCPNotificationHub(max_global=sse_max_global, max_per_session=sse_max_per_session)
 
+    raw_static_allowed = get_setting("TASK_GATEWAY_ALLOWED_NODES", "")
+    static_token_allowed_nodes = mesh_security.parse_allowed_nodes_value(
+        raw_static_allowed,
+        default_local=True,
+    )
+    static_token_global_write = _get_bool("TASK_GATEWAY_GLOBAL_WRITE", False)
+    static_token_wildcard_warning = "*" in static_token_allowed_nodes
+    if static_token_wildcard_warning:
+        main_log.warning(
+            "SECURITY WARNING: TASK_GATEWAY_ALLOWED_NODES includes '*' — static TASK_GATEWAY_TOKEN can access ALL nodes."
+        )
+    raw_mesh_cidrs = get_setting("GEMBRIDGE_TRUSTED_MESH_CIDRS", "")
+    trusted_mesh_cidrs = mesh_security.parse_trusted_mesh_cidrs(raw_mesh_cidrs or None)
+    try:
+        node_reconnect_grace_sec = max(
+            0.0,
+            min(300.0, float(get_setting("GEMBRIDGE_NODE_RECONNECT_GRACE_SEC", "20"))),
+        )
+    except ValueError:
+        node_reconnect_grace_sec = 20.0
+    raw_remote_hub_allow = get_setting("GEMBRIDGE_REMOTE_MCP_HUB_ALLOWLIST", "")
+    remote_mcp_hub_allowlist = frozenset(
+        item.strip().lower() for item in raw_remote_hub_allow.replace(";", ",").split(",") if item.strip()
+    )
+
     ctx = GatewayContext(
         script_dir=SCRIPT_DIR,
         home_dir=resolved_home,
@@ -824,6 +869,14 @@ def init_context(
         allow_setup_ui=allow_setup_ui,
         search_engine_pref=search_engine_pref,
         env_passthrough_keys=env_passthrough_keys,
+        nodes_db=nodes_db,
+        edge_state_db=edge_state_db,
+        static_token_allowed_nodes=static_token_allowed_nodes,
+        static_token_global_write=static_token_global_write,
+        static_token_wildcard_warning=static_token_wildcard_warning,
+        trusted_mesh_cidrs=trusted_mesh_cidrs,
+        node_reconnect_grace_sec=node_reconnect_grace_sec,
+        remote_mcp_hub_allowlist=remote_mcp_hub_allowlist,
         _logger_names=logger_names,
     )
 
@@ -864,6 +917,12 @@ def init_context(
         collab_db,
         redact_fn=ctx.redact,
         extra_secrets_fn=_extra_secrets_fn,
+    )
+    ctx.node_registry = node_registry.NodeRegistry(nodes_db)
+    ctx.node_broker = node_router.NodeBroker(
+        ctx.node_registry,
+        trusted_mesh_cidrs=ctx.trusted_mesh_cidrs,
+        reconnect_grace_sec=ctx.node_reconnect_grace_sec,
     )
 
     jobs_store._init_jobs_db(ctx)

@@ -30,8 +30,38 @@ import time
 from typing import Any, Callable
 
 from . import config as cfg
+from . import mesh_security
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+VALID_VISIBILITIES = ("global", "node", "private")
+
+
+def _build_memory_visibility_sql(
+    principal: Any | None,
+    *,
+    alias: str = "",
+) -> tuple[str, list[Any]]:
+    if principal is None:
+        return "", []
+    p = f"{alias}." if alias else ""
+    if principal.has_wildcard():
+        if getattr(principal, "auth_type", "") == "local_ui":
+            return "", []
+        return f"({p}visibility != 'private' OR {p}author_subject = ?)", [str(principal.subject)]
+    allowed = [
+        n
+        for n in getattr(principal, "allowed_nodes", ())
+        if n == "local" or mesh_security.is_valid_remote_node_id(n)
+    ]
+    if not allowed:
+        return "1 = 0", []
+    ph = ",".join("?" for _ in allowed)
+    sql = (
+        f"({p}visibility = 'global' "
+        f"OR ({p}visibility = 'node' AND {p}node_id IN ({ph})) "
+        f"OR ({p}visibility = 'private' AND {p}author_subject = ? AND {p}node_id IN ({ph})))"
+    )
+    return sql, [*allowed, str(principal.subject), *allowed]
 
 VALID_KINDS: tuple[str, ...] = ("rule", "preference", "decision", "fact", "pitfall")
 VALID_STATUSES: tuple[str, ...] = ("active", "superseded", "archived")
@@ -301,12 +331,25 @@ class MemoryStore:
                             principal_id TEXT NOT NULL DEFAULT '',
                             trust_tier TEXT NOT NULL DEFAULT 'agent',
                             pinned INTEGER NOT NULL DEFAULT 0,
+                            node_id TEXT NOT NULL DEFAULT 'local',
+                            visibility TEXT NOT NULL DEFAULT 'node',
+                            author_subject TEXT NOT NULL DEFAULT '',
+                            author_scope TEXT NOT NULL DEFAULT '',
                             created_at REAL NOT NULL,
                             updated_at REAL NOT NULL,
                             expires_at REAL
                         )
                         """
                     )
+                    mcols = {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}
+                    if "node_id" not in mcols:
+                        conn.execute("ALTER TABLE memories ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local'")
+                    if "visibility" not in mcols:
+                        conn.execute("ALTER TABLE memories ADD COLUMN visibility TEXT NOT NULL DEFAULT 'node'")
+                    if "author_subject" not in mcols:
+                        conn.execute("ALTER TABLE memories ADD COLUMN author_subject TEXT NOT NULL DEFAULT ''")
+                    if "author_scope" not in mcols:
+                        conn.execute("ALTER TABLE memories ADD COLUMN author_scope TEXT NOT NULL DEFAULT ''")
                     conn.execute(
                         """
                         CREATE INDEX IF NOT EXISTS idx_memories_scope_status_pin_seq
@@ -591,6 +634,10 @@ class MemoryStore:
             "principal_id": str(row["principal_id"]),
             "trust_tier": str(row["trust_tier"]),
             "pinned": bool(row["pinned"]),
+            "node_id": str(row["node_id"] or "local") if "node_id" in row.keys() else "local",
+            "visibility": str(row["visibility"] or "node") if "visibility" in row.keys() else "node",
+            "author_subject": str(row["author_subject"] or "") if "author_subject" in row.keys() else "",
+            "author_scope": str(row["author_scope"] or "") if "author_scope" in row.keys() else "",
             "created_at": float(row["created_at"]),
             "updated_at": float(row["updated_at"]),
             "expires_at": float(row["expires_at"]) if row["expires_at"] is not None else None,
@@ -620,6 +667,12 @@ class MemoryStore:
         mem_id: str | None = None,
         supersede_id: str | None = None,
         ttl_hours: float | None = None,
+        node_id: str = "local",
+        visibility: str = "node",
+        author_subject: str = "",
+        author_scope: str = "",
+        global_write: bool = False,
+        principal: Any | None = None,
     ) -> dict[str, Any]:
         """Create, update, deduplicate, or supersede a durable memory entry."""
         if not isinstance(title, str) or not title.strip():
@@ -628,8 +681,17 @@ class MemoryStore:
             raise ValueError("content must be a non-empty string")
         if trust_tier not in VALID_TRUST_TIERS:
             raise ValueError(f"trust_tier must be one of {VALID_TRUST_TIERS}")
-        if pinned is True and trust_tier != "human":
-            raise PermissionError("Only local /ui human actions can pin memories")
+        clean_vis = (visibility or "node").strip().lower()
+        if clean_vis not in VALID_VISIBILITIES:
+            raise ValueError(f"visibility must be one of {VALID_VISIBILITIES}")
+        clean_node = mesh_security.validate_target_node_id(node_id or "local")
+        eff_global_write = bool(global_write) or (trust_tier == "human")
+        if pinned is True and (trust_tier != "human" or not eff_global_write):
+            raise PermissionError("Only local /ui human actions with global_write can pin memories")
+        if clean_vis == "global" and not eff_global_write:
+            raise PermissionError("Writing visibility='global' memory requires global_write permission")
+        clean_author_subject = str(author_subject or principal_id or "").strip()[:MAX_PRINCIPAL_CHARS]
+        clean_author_scope = str(author_scope or "").strip()[:128]
 
         clean_scope = normalize_scope(scope, allow_empty=False)
         clean_kind = (kind or "fact").strip().lower()
@@ -685,15 +747,21 @@ class MemoryStore:
             try:
                 conn.execute("BEGIN IMMEDIATE;")
                 try:
+                    vis_sql_save, vis_params_save = _build_memory_visibility_sql(principal)
+                    vis_and_save = f" AND {vis_sql_save}" if vis_sql_save else ""
+
                     # Path 1: Explicit supersede_id -> insert new row and mark old row superseded
                     if supersede_id:
                         old_row = conn.execute(
-                            "SELECT * FROM memories WHERE id = ?", (supersede_id.strip(),)
+                            f"SELECT * FROM memories WHERE id = ?{vis_and_save}",
+                            (supersede_id.strip(), *vis_params_save),
                         ).fetchone()
                         if old_row is None:
                             raise KeyError(f"Memory to supersede not found: {supersede_id}")
                         if (str(old_row["trust_tier"]) == "human" or int(old_row["pinned"]) == 1) and trust_tier != "human":
                             raise PermissionError("Agents cannot supersede human or pinned memories")
+                        if str(old_row["visibility"] or "node") == "global" and not eff_global_write:
+                            raise PermissionError("Superseding visibility='global' memory requires global_write permission")
 
                         eff_tags = str(old_row["tags"]) if clean_tags is None else clean_tags
                         eff_pinned = 1 if (pinned is True and trust_tier == "human") else 0
@@ -707,8 +775,9 @@ class MemoryStore:
                             INSERT INTO memories (
                                 id, scope, kind, status, superseded_by, title, summary, content,
                                 content_hash, tags, author, principal_id, trust_tier, pinned,
+                                node_id, visibility, author_subject, author_scope,
                                 created_at, updated_at, expires_at
-                            ) VALUES (?, ?, ?, 'active', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ) VALUES (?, ?, ?, 'active', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 new_id,
@@ -723,6 +792,10 @@ class MemoryStore:
                                 clean_principal,
                                 trust_tier,
                                 eff_pinned,
+                                clean_node,
+                                clean_vis,
+                                clean_author_subject,
+                                clean_author_scope,
                                 now,
                                 now,
                                 new_expires_at,
@@ -750,41 +823,55 @@ class MemoryStore:
                             "item": item,
                         }
 
-                    # Path 2: Explicit mem_id update or dedup lookup
+                    # Path 2: Explicit mem_id update or dedup lookup (strictly scoped by node/visibility/principal)
                     existing: sqlite3.Row | None = None
                     matched_by_hash_only = False
                     if mem_id:
                         existing = conn.execute(
-                            "SELECT * FROM memories WHERE id = ?", (mem_id.strip(),)
+                            f"SELECT * FROM memories WHERE id = ?{vis_and_save}",
+                            (mem_id.strip(), *vis_params_save),
                         ).fetchone()
                         if existing is None:
                             raise KeyError(f"Memory not found: {mem_id}")
                     else:
                         existing = conn.execute(
-                            """
+                            f"""
                             SELECT * FROM memories
                             WHERE status = 'active' AND scope = ? AND kind = ? AND lower(title) = lower(?)
+                              AND node_id = ? AND visibility = ?
+                              AND (visibility != 'private' OR author_subject = ?)
                               AND (expires_at IS NULL OR expires_at > ?)
                             ORDER BY seq DESC
                             LIMIT 1
                             """,
-                            (clean_scope, clean_kind, clean_title, now),
+                            (clean_scope, clean_kind, clean_title, clean_node, clean_vis, clean_author_subject, now),
                         ).fetchone()
                         if existing is None:
                             existing = conn.execute(
-                                """
+                                f"""
                                 SELECT * FROM memories
                                 WHERE status = 'active' AND scope = ? AND content_hash = ?
+                                  AND node_id = ? AND visibility = ?
+                                  AND (visibility != 'private' OR author_subject = ?)
                                   AND (expires_at IS NULL OR expires_at > ?)
                                 ORDER BY seq DESC
                                 LIMIT 1
                                 """,
-                                (clean_scope, content_hash, now),
+                                (clean_scope, content_hash, clean_node, clean_vis, clean_author_subject, now),
                             ).fetchone()
                             if existing is not None:
                                 matched_by_hash_only = True
 
                     if existing is not None:
+                        if str(existing["visibility"] or "node") == "global" and not eff_global_write:
+                            raise PermissionError("Modifying visibility='global' memory requires global_write permission")
+                        if (
+                            str(existing["visibility"] or "node") == "private"
+                            and clean_author_subject
+                            and str(existing["author_subject"] or "") != clean_author_subject
+                            and trust_tier != "human"
+                        ):
+                            raise PermissionError("Cannot modify another principal's private memory")
                         is_protected = str(existing["trust_tier"]) == "human" or int(existing["pinned"]) == 1
                         eff_tags = str(existing["tags"]) if clean_tags is None else clean_tags
                         eff_pinned = int(existing["pinned"]) if pinned is None else (1 if pinned else 0)
@@ -890,8 +977,9 @@ class MemoryStore:
                         INSERT INTO memories (
                             id, scope, kind, status, superseded_by, title, summary, content,
                             content_hash, tags, author, principal_id, trust_tier, pinned,
+                            node_id, visibility, author_subject, author_scope,
                             created_at, updated_at, expires_at
-                        ) VALUES (?, ?, ?, 'active', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, 'active', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             new_id,
@@ -906,6 +994,10 @@ class MemoryStore:
                             clean_principal,
                             trust_tier,
                             eff_pinned,
+                            clean_node,
+                            clean_vis,
+                            clean_author_subject,
+                            clean_author_scope,
                             now,
                             now,
                             new_expires_at,
@@ -940,6 +1032,8 @@ class MemoryStore:
         status: str = "active",
         limit: int = 20,
         include_content: bool = False,
+        node_id: str = "",
+        principal: Any | None = None,
     ) -> dict[str, Any]:
         """Search memories with weighted CJK-aware FTS5 BM25 + LIKE fallback (compact index by default)."""
         norm_scope = normalize_scope(scope, allow_empty=True)
@@ -981,6 +1075,13 @@ class MemoryStore:
         if eff_since_seq > 0:
             filters.append("m.seq > ?")
             filter_params.append(eff_since_seq)
+        if node_id and node_id.strip():
+            filters.append("m.node_id = ?")
+            filter_params.append(mesh_security.validate_target_node_id(node_id))
+        vis_sql, vis_params = _build_memory_visibility_sql(principal, alias="m")
+        if vis_sql:
+            filters.append(vis_sql)
+            filter_params.extend(vis_params)
 
         where_sql = (" AND ".join(filters)) if filters else "1=1"
 
@@ -1086,7 +1187,13 @@ class MemoryStore:
         finally:
             conn.close()
 
-    def get_memories(self, ids: Sequence[str], max_total_chars: int = 16000) -> dict[str, Any]:
+    def get_memories(
+        self,
+        ids: Sequence[str],
+        max_total_chars: int = 16000,
+        *,
+        principal: Any | None = None,
+    ) -> dict[str, Any]:
         """Batch hydrate full memory records by `mem_*` IDs within a character budget."""
         if isinstance(ids, str):
             raw_ids = [ids]
@@ -1115,9 +1222,11 @@ class MemoryStore:
         conn = self._connect()
         try:
             placeholders = ",".join("?" for _ in ordered_ids)
+            vis_sql, vis_params = _build_memory_visibility_sql(principal)
+            extra_where = f" AND {vis_sql}" if vis_sql else ""
             rows = conn.execute(
-                f"SELECT * FROM memories WHERE id IN ({placeholders})",
-                tuple(ordered_ids),
+                f"SELECT * FROM memories WHERE id IN ({placeholders}){extra_where}",
+                (*ordered_ids, *vis_params),
             ).fetchall()
             by_id = {str(r["id"]): r for r in rows}
 
@@ -1216,26 +1325,42 @@ class MemoryStore:
             finally:
                 conn.close()
 
-    def delete_memory(self, mem_id: str, *, hard: bool = False, trust_tier: str = "agent") -> dict[str, Any]:
-        """Soft-archive (default) or hard-delete a memory entry, enforcing human/pinned protection."""
+    def delete_memory(
+        self,
+        mem_id: str,
+        *,
+        hard: bool = False,
+        trust_tier: str = "agent",
+        principal: Any | None = None,
+        global_write: bool = False,
+    ) -> dict[str, Any]:
+        """Soft-archive (default) or hard-delete a memory entry, enforcing human/pinned/ACL protection."""
         if trust_tier not in VALID_TRUST_TIERS:
             raise ValueError(f"trust_tier must be one of {VALID_TRUST_TIERS}")
         mid = str(mem_id or "").strip()
         if not mid:
             raise ValueError("mem_id is required")
         now = time.time()
+        vis_sql, vis_params = _build_memory_visibility_sql(principal)
+        vis_and = f" AND {vis_sql}" if vis_sql else ""
+        eff_global_write = bool(global_write) or (trust_tier == "human")
 
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE;")
                 try:
-                    row = conn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
+                    row = conn.execute(
+                        f"SELECT * FROM memories WHERE id = ?{vis_and}",
+                        (mid, *vis_params),
+                    ).fetchone()
                     if row is None:
                         conn.execute("COMMIT;")
                         return {"ok": False, "deleted": False, "id": mid, "reason": "not_found"}
                     if (str(row["trust_tier"]) == "human" or int(row["pinned"]) == 1) and trust_tier != "human":
                         raise PermissionError("Agents cannot delete human or pinned memories")
+                    if str(row["visibility"] or "node") == "global" and not eff_global_write:
+                        raise PermissionError("Deleting visibility='global' memory requires global_write permission")
 
                     seq = int(row["seq"])
                     if hard:
@@ -1262,38 +1387,42 @@ class MemoryStore:
             finally:
                 conn.close()
 
-    def stats(self) -> dict[str, Any]:
-        """Return compact counts and metadata for /ui overview and diagnostics."""
+    def stats(self, *, principal: Any | None = None) -> dict[str, Any]:
+        """Return compact counts and metadata for /ui overview and diagnostics (ACL-scoped when principal given)."""
         now = time.time()
+        vis_sql, vis_params = _build_memory_visibility_sql(principal)
+        vis_where = f" WHERE {vis_sql}" if vis_sql else ""
+        vis_and = f" AND {vis_sql}" if vis_sql else ""
         conn = self._connect()
         try:
-            total = int(conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
-            active_where = "status = 'active' AND (expires_at IS NULL OR expires_at > ?)"
-            active_count = int(conn.execute(f"SELECT COUNT(*) FROM memories WHERE {active_where}", (now,)).fetchone()[0])
+            total = int(conn.execute(f"SELECT COUNT(*) FROM memories{vis_where}", tuple(vis_params)).fetchone()[0])
+            active_where = f"status = 'active' AND (expires_at IS NULL OR expires_at > ?){vis_and}"
+            active_params = (now, *vis_params)
+            active_count = int(conn.execute(f"SELECT COUNT(*) FROM memories WHERE {active_where}", active_params).fetchone()[0])
             pinned_count = int(
-                conn.execute(f"SELECT COUNT(*) FROM memories WHERE {active_where} AND pinned = 1", (now,)).fetchone()[0]
+                conn.execute(f"SELECT COUNT(*) FROM memories WHERE {active_where} AND pinned = 1", active_params).fetchone()[0]
             )
             human_count = int(
                 conn.execute(
-                    f"SELECT COUNT(*) FROM memories WHERE {active_where} AND trust_tier = 'human'", (now,)
+                    f"SELECT COUNT(*) FROM memories WHERE {active_where} AND trust_tier = 'human'", active_params
                 ).fetchone()[0]
             )
             agent_count = int(
                 conn.execute(
-                    f"SELECT COUNT(*) FROM memories WHERE {active_where} AND trust_tier = 'agent'", (now,)
+                    f"SELECT COUNT(*) FROM memories WHERE {active_where} AND trust_tier = 'agent'", active_params
                 ).fetchone()[0]
             )
-            max_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM memories").fetchone()[0])
+            max_seq = int(conn.execute(f"SELECT COALESCE(MAX(seq), 0) FROM memories{vis_where}", tuple(vis_params)).fetchone()[0])
 
             scope_rows = conn.execute(
                 f"SELECT scope, COUNT(*) AS cnt FROM memories WHERE {active_where} GROUP BY scope ORDER BY cnt DESC, scope ASC",
-                (now,),
+                active_params,
             ).fetchall()
             scopes = {str(r["scope"]): int(r["cnt"]) for r in scope_rows}
 
             kind_rows = conn.execute(
                 f"SELECT kind, COUNT(*) AS cnt FROM memories WHERE {active_where} GROUP BY kind",
-                (now,),
+                active_params,
             ).fetchall()
             by_kind = {k: 0 for k in VALID_KINDS}
             for r in kind_rows:
@@ -1313,7 +1442,13 @@ class MemoryStore:
         finally:
             conn.close()
 
-    def get_spec_digest(self, project: str = "", max_tokens: int = 550) -> dict[str, Any]:
+    def get_spec_digest(
+        self,
+        project: str = "",
+        max_tokens: int = 550,
+        *,
+        principal: Any | None = None,
+    ) -> dict[str, Any]:
         """Return a token-budgeted Turn-0 digest for `workspace_spec(include=['memory'])`.
 
         - Uses CJK-weighted token budget (`cjk * 1.8 + ascii * 0.35`).
@@ -1328,29 +1463,34 @@ class MemoryStore:
         conn = self._connect()
         try:
             active_where = "status = 'active' AND (expires_at IS NULL OR expires_at > ?)"
+            vis_sql, vis_params = _build_memory_visibility_sql(principal)
+            vis_clause = f" AND {vis_sql}" if vis_sql else ""
             total_active = int(
-                conn.execute(f"SELECT COUNT(*) FROM memories WHERE {active_where}", (now,)).fetchone()[0]
+                conn.execute(
+                    f"SELECT COUNT(*) FROM memories WHERE {active_where}{vis_clause}",
+                    (now, *vis_params),
+                ).fetchone()[0]
             )
 
             if proj_scope and proj_scope != "global":
                 pin_rows = conn.execute(
                     f"""
                     SELECT * FROM memories
-                    WHERE {active_where} AND trust_tier = 'human' AND pinned = 1
+                    WHERE {active_where}{vis_clause} AND trust_tier = 'human' AND pinned = 1
                       AND scope IN ('global', ?)
                     ORDER BY CASE WHEN scope = 'global' THEN 0 ELSE 1 END, seq ASC
                     """,
-                    (now, proj_scope),
+                    (now, *vis_params, proj_scope),
                 ).fetchall()
             else:
                 pin_rows = conn.execute(
                     f"""
                     SELECT * FROM memories
-                    WHERE {active_where} AND trust_tier = 'human' AND pinned = 1
+                    WHERE {active_where}{vis_clause} AND trust_tier = 'human' AND pinned = 1
                       AND scope = 'global'
                     ORDER BY seq ASC
                     """,
-                    (now,),
+                    (now, *vis_params),
                 ).fetchall()
 
             used_tokens = _estimate_tokens(UNTRUSTED_DATA_NOTE)
@@ -1405,11 +1545,11 @@ class MemoryStore:
                         f"""
                         SELECT id, seq, scope, kind, title, author, trust_tier, updated_at
                         FROM memories
-                        WHERE {active_where} AND pinned = 0 AND scope IN ('global', ?)
+                        WHERE {active_where}{vis_clause} AND pinned = 0 AND scope IN ('global', ?)
                         ORDER BY seq DESC
                         LIMIT 5
                         """,
-                        (now, proj_scope),
+                        (now, *vis_params, proj_scope),
                     ).fetchall()
                     recent_used = 0
                     for r in recent_rows:
@@ -1444,7 +1584,13 @@ class MemoryStore:
         finally:
             conn.close()
 
-    def export_markdown(self, scope: str = "", include_archived: bool = False) -> str:
+    def export_markdown(
+        self,
+        scope: str = "",
+        include_archived: bool = False,
+        *,
+        principal: Any | None = None,
+    ) -> str:
         """Full paginated Markdown export of memories with zero row-cap truncation."""
         norm_scope = normalize_scope(scope, allow_empty=True)
         now = time.time()
@@ -1471,6 +1617,10 @@ class MemoryStore:
                     clauses.append("status = 'active'")
                     clauses.append("(expires_at IS NULL OR expires_at > ?)")
                     params.append(now)
+                vis_sql, vis_params = _build_memory_visibility_sql(principal)
+                if vis_sql:
+                    clauses.append(vis_sql)
+                    params.extend(vis_params)
                 where_sql = " AND ".join(clauses)
                 rows = conn.execute(
                     f"SELECT * FROM memories WHERE {where_sql} ORDER BY seq ASC LIMIT ?",

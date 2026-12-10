@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Multi-Device Mesh & Multi-Account Routing (`M:1:N` Hub-and-Spoke)**: Connects multiple AI accounts (`oauth_grants.allowed_nodes` + unified `AuthPrincipal`) through one unified `/mcp` Hub to multiple heterogeneous Edge Nodes with zero new core dependencies (`starlette` + `uvicorn` only).
+  - **Overlay Mesh-First Dual-Mode Transport (`gateway/mesh_detect.py`, `gateway/node_router.py`, `gateway/node_agent.py`)**: Automatically detects encrypted overlay interfaces (**EasyTier**, **Tailscale**, **WireGuard**; excluding physical Wi-Fi/LAN and Docker/WSL NICs by default) for direct P2P `direct_mesh` HTTP routing with automatic `reverse_sse` (`GET /internal/nodes/stream` + `POST /internal/nodes/reply`) NAT-traversal fallback and 2-success + 30s cooldown hysteresis.
+  - **Zero-Trust Mesh Security & Anti-Oracle ACL (`gateway/mesh_security.py`, `gateway/node_registry.py`)**: Pure-stdlib RFC 5869 HKDF-SHA256 directional subkeys (`k_node_to_hub` / `k_hub_to_node`), HMAC-SHA256 request signing (`±30s` + Nonce cache), zero-token Challenge-Response `/internal/node/ping`, strict literal-IP SSRF guard (`GEMBRIDGE_TRUSTED_MESH_CIDRS`), fail-closed `AuthPrincipal` (default `["local"]`), `visibility=global` write gate, and `n:<node_id>:<local_id>` Hub-boundary handle wrapping.
+  - **CLI & `/ui` Controls (`gateway/cli.py`, `/ui` Nodes tab)**: Added `gembridge node {pair, join, up, list, revoke, probe}`, Hub `/ui` Nodes & Grant ACL matrix, and Edge loopback `/ui` Remote Kill Switch.
+
 ## [0.9.5] - 2026-12-09
 
 ### Added

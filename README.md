@@ -61,6 +61,7 @@ Run `gembridge --version` (`-V`) to inspect the installed version, or use any of
 | `gembridge rotate-token` | Atomically generate a fresh 64-hex `TASK_GATEWAY_TOKEN` with owner-only ACLs |
 | `gembridge doctor` | Run built-in local health, ACL, workspace, tunnel, and DB checks (`--json`, `--live`) |
 | `gembridge service` | Manage OS background services: `install`, `uninstall`, `status`, or `render` (Windows Task Scheduler, Linux `systemd --user`, macOS `launchd`; install requires `pip install` or `uv tool install`, not an ephemeral `uvx` cache) |
+| `gembridge node` | Manage multi-device mesh nodes (`M:1:N`): `pair`, `join`, `up`, `list`, `revoke`, `probe` (supports EasyTier / Tailscale / WireGuard `direct_mesh` P2P + zero-dependency `reverse_sse` NAT fallback) |
 
 ### Or ask your coding agent
 

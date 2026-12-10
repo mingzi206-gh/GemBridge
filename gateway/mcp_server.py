@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import hashlib
 import inspect
 import json
 import logging
@@ -37,6 +38,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from . import __version__ as _PKG_VERSION
+from . import mesh_security
 from . import office_ops
 from .oauth_server import (
     MAX_ACTIVE_PAIRING_CODES,
@@ -263,9 +265,9 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "include": {
                     "type": "array",
-                    "maxItems": 6,
-                    "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub", "memory"]},
-                    "description": "Optional extra orientation sections gathered concurrently (bounded 1.5s/section): 'tree' (BFS shallow listing; depth 1 on broad drive roots, depth 2 on project roots), 'git' (branch/status/commits), 'runtime' (active procs, recent jobs & desktop CLIs), 'ports' (safe loopback dev listeners excluding gateway port), 'hub' (enabled bridged MCP servers), 'memory' (pinned rules, recent memory index & active collab board/leases summary).",
+                    "maxItems": 7,
+                    "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub", "memory", "nodes"]},
+                    "description": "Optional extra orientation sections gathered concurrently (bounded 1.5s/section): 'tree' (BFS shallow listing; depth 1 on broad drive roots, depth 2 on project roots), 'git' (branch/status/commits), 'runtime' (active procs, recent jobs & desktop CLIs), 'ports' (safe loopback dev listeners excluding gateway port), 'hub' (enabled bridged MCP servers), 'memory' (pinned rules, recent memory index & active collab board/leases summary), 'nodes' (authorized local/remote nodes and transport status).",
                 },
                 "tree_max_entries": {
                     "type": "integer",
@@ -1010,6 +1012,52 @@ _MUTATING_MCP_TOOLS = frozenset(
     }
 )
 
+_DEVICE_READONLY_TOOLS = frozenset(
+    {
+        "workspace_spec",
+        "files_list",
+        "files_glob",
+        "files_search",
+        "files_search_batch",
+        "files_outline",
+        "files_read",
+        "files_read_batch",
+        "files_read_image",
+        "office_read",
+        "local_http_check",
+        "job_status",
+        "job_list",
+        "mcp_hub_search",
+    }
+)
+
+_DEVICE_MUTATING_TOOLS = frozenset(
+    {
+        "files_patch",
+        "files_write",
+        "files_move",
+        "files_delete",
+        "office_write",
+        "checkpoints_manage",
+        "exec_tool",
+        "job_submit",
+        "job_cancel",
+        "shell_exec",
+        "proc_manage",
+        "desktop_handoff",
+        "mcp_hub_call",
+    }
+)
+
+_HANDLE_PARAM_BY_TOOL: dict[str, str] = {
+    "job_status": "job_id",
+    "job_cancel": "job_id",
+    "proc_manage": "proc_id",
+    "checkpoints_manage": "cp_id",
+}
+
+_MAX_NODE_ROSTER_CHARS = 180
+
 
 def list_effective_tool_names(
     *,
@@ -1063,6 +1111,8 @@ def build_mcp_and_oauth_routes(
     mcp_hub: Any | None = None,
     shutdown_event: asyncio.Event | None = None,
     notification_hub: MCPNotificationHub | None = None,
+    node_registry: Any | None = None,
+    node_broker: Any | None = None,
 ) -> list[Route]:
     """Build Starlette routes for RFC 9728 / RFC 8414 / OAuth 2.1 PKCE / DCR + MCP Streamable HTTP & SSE."""
     notify_hub = notification_hub or MCPNotificationHub()
@@ -1077,6 +1127,115 @@ def build_mcp_and_oauth_routes(
                 setattr(mcp_hub, "on_tools_changed", notify_hub.notify_tools_changed)
             except Exception:
                 pass
+
+    _topology_hash_lock = threading.Lock()
+    _last_topology_schema_hash: list[str] = [""]
+
+    def _compute_topology_schema_hash() -> str:
+        if node_registry is None:
+            return "single"
+        remote_ids = node_registry.active_remote_node_ids()
+        # Only static registered node set affects tools/list schema (never live online status).
+        raw = json.dumps({"has_remote": bool(remote_ids), "ids": remote_ids}, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _on_node_topology_changed() -> None:
+        new_h = _compute_topology_schema_hash()
+        with _topology_hash_lock:
+            if new_h == _last_topology_schema_hash[0]:
+                return
+            _last_topology_schema_hash[0] = new_h
+        notify_hub.notify_tools_changed()
+
+    _last_topology_schema_hash[0] = _compute_topology_schema_hash()
+    if node_broker is not None:
+        node_broker.on_topology_changed = _on_node_topology_changed
+
+    def _get_request_principal(request: Request) -> mesh_security.AuthPrincipal | None:
+        st_obj = getattr(request, "state", None)
+        if st_obj is None:
+            return None
+        p = getattr(st_obj, "auth_principal", None)
+        if isinstance(p, mesh_security.AuthPrincipal):
+            return p
+        ident = getattr(st_obj, "caller_identity", None)
+        if ident is not None and callable(getattr(ident, "to_principal", None)):
+            return ident.to_principal()
+        return None
+
+    def _visible_remote_nodes(principal: mesh_security.AuthPrincipal | None) -> list[dict[str, Any]]:
+        if node_registry is None or principal is None:
+            return []
+        all_nodes = node_registry.list_nodes(include_revoked=False)
+        return [n for n in all_nodes if principal.can_access(str(n.get("node_id") or ""))]
+
+    def _build_node_roster_segment(principal: mesh_security.AuthPrincipal | None) -> str:
+        visible_remote = _visible_remote_nodes(principal)
+        if not visible_remote or principal is None:
+            return ""
+        # Deterministic sort: online first, then node_id ascending
+        ordered = sorted(
+            visible_remote,
+            key=lambda n: (str(n.get("status") or "offline") != "online", str(n.get("node_id") or "")),
+        )
+        entries: list[str] = []
+        if principal.can_access("local"):
+            entries.append("local(hub)")
+        for n in ordered:
+            nid = str(n.get("node_id") or "")
+            os_short = str(n.get("os") or "edge")[:6]
+            st_lbl = str(n.get("status") or "offline")
+            entries.append(f"{nid}({os_short},{st_lbl})")
+
+        prefix = "Nodes: "
+        kept: list[str] = []
+        total = len(entries)
+        for idx, item in enumerate(entries):
+            remaining = total - (idx + 1)
+            suffix = f", ... (+{remaining} more; use workspace_spec)" if remaining > 0 else "."
+            cand = prefix + ", ".join([*kept, item]) + suffix
+            if len(cand) <= _MAX_NODE_ROSTER_CHARS:
+                kept.append(item)
+            else:
+                rem_all = total - len(kept)
+                if kept:
+                    out = prefix + ", ".join(kept) + f", ... (+{rem_all} more; use workspace_spec)"
+                else:
+                    out = f"Nodes: {total} available (use workspace_spec)."
+                return out[:_MAX_NODE_ROSTER_CHARS]
+        out = prefix + ", ".join(kept) + "."
+        return out[:_MAX_NODE_ROSTER_CHARS]
+
+    def _pack_remote_handles_in_payload(node_id: str, tool_name: str, data: dict[str, Any]) -> dict[str, Any]:
+        if node_id == "local" or not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for id_key in ("job_id", "proc_id", "cp_id", "checkpoint_id"):
+            val = out.get(id_key)
+            if isinstance(val, str) and val.strip() and not val.startswith("n:"):
+                out[id_key] = mesh_security.pack_node_handle(node_id, val.strip())
+        if isinstance(out.get("job"), dict) and isinstance(out["job"].get("job_id"), str):
+            jcopy = dict(out["job"])
+            if not jcopy["job_id"].startswith("n:"):
+                jcopy["job_id"] = mesh_security.pack_node_handle(node_id, jcopy["job_id"])
+            out["job"] = jcopy
+        if isinstance(out.get("structuredContent"), dict):
+            out["structuredContent"] = _pack_remote_handles_in_payload(node_id, tool_name, out["structuredContent"])
+        for list_key, item_id_key in (("jobs", "job_id"), ("procs", "proc_id"), ("checkpoints", "cp_id")):
+            items = out.get(list_key)
+            if isinstance(items, list):
+                packed_list = []
+                for item in items:
+                    if isinstance(item, dict) and isinstance(item.get(item_id_key), str) and item[item_id_key].strip():
+                        icopy = dict(item)
+                        if not icopy[item_id_key].startswith("n:"):
+                            icopy[item_id_key] = mesh_security.pack_node_handle(node_id, icopy[item_id_key].strip())
+                        icopy.setdefault("node", node_id)
+                        packed_list.append(icopy)
+                    else:
+                        packed_list.append(item)
+                out[list_key] = packed_list
+        return out
 
     _session_clients_lock = threading.Lock()
     _session_clients: collections.OrderedDict[tuple[str, str], str] = collections.OrderedDict()
@@ -1210,12 +1369,17 @@ def build_mcp_and_oauth_routes(
             "mount_aliases": raw.get("mount_aliases"),
             "hub_summary": raw.get("hub_summary"),
             "handoff_beacon": raw.get("handoff_beacon"),
+            "get_handoff_beacon": raw.get("get_handoff_beacon"),
             "shell_dialect": raw.get("shell_dialect"),
             "desktop_clis": raw.get("desktop_clis"),
             "is_broad_workspace": bool(raw.get("is_broad_workspace", False)),
         }
 
-    def _build_effective_tool_defs(state: dict[str, Any]) -> list[dict[str, Any]]:
+    def _build_effective_tool_defs(
+        state: dict[str, Any],
+        *,
+        principal: mesh_security.AuthPrincipal | None = None,
+    ) -> list[dict[str, Any]]:
         eff_ro = bool(state["read_only"])
         eff_shell = bool(state["allow_shell"]) and not eff_ro
         eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
@@ -1300,9 +1464,56 @@ def build_mcp_and_oauth_routes(
                                     }
                                 defs.append(bcopy)
                             else:
-                                defs.append(btool)
+                                defs.append(json.loads(json.dumps(btool)))
                 except Exception:
                     pass
+
+        # Inject `node` parameter ONLY when >=1 registered remote node is visible to this principal.
+        # Single-device deployments (0 remote nodes) keep 100% untouched schemas & exact tool counts.
+        registered_remote = node_registry.active_remote_node_ids() if node_registry is not None else []
+        visible_remote = _visible_remote_nodes(principal) if registered_remote else []
+        if registered_remote and visible_remote and principal is not None:
+            static_auth_count = principal.static_authorized_node_count(registered_remote)
+            require_node_on_mutating = static_auth_count >= 2
+            for td in defs:
+                tname = str(td.get("name") or "")
+                schema = td.get("inputSchema")
+                if not isinstance(schema, dict):
+                    continue
+                props = schema.setdefault("properties", {})
+                if not isinstance(props, dict):
+                    continue
+                if tname in _DEVICE_MUTATING_TOOLS:
+                    props["node"] = {
+                        "type": "string",
+                        "description": "Target device node_id ('local' or an authorized remote node_id). Required when multiple nodes are authorized.",
+                    }
+                    if require_node_on_mutating:
+                        req_list = schema.setdefault("required", [])
+                        if isinstance(req_list, list) and "node" not in req_list:
+                            req_list.append("node")
+                elif tname in _DEVICE_READONLY_TOOLS:
+                    node_desc = (
+                        "Target device node_id ('local', an authorized remote node_id, or '*' to aggregate authorized online nodes)."
+                        if tname == "job_list"
+                        else "Target device node_id (default 'local')."
+                    )
+                    props["node"] = {
+                        "type": "string",
+                        "default": "local",
+                        "description": node_desc,
+                    }
+                elif tname in ("memory_manage", "collab_board"):
+                    props["node"] = {
+                        "type": "string",
+                        "description": "Optional node_id filter or target node (default 'local').",
+                    }
+                    props["visibility"] = {
+                        "type": "string",
+                        "enum": ["global", "node", "private"],
+                        "default": "node",
+                        "description": "Visibility scope ('node' default; 'global' requires global_write permission).",
+                    }
         return defs
 
     def _public_base_url(request: Request) -> str:
@@ -1374,6 +1585,9 @@ def build_mcp_and_oauth_routes(
             caller_ident = getattr(orig_state, "caller_identity", None)
             if caller_ident is not None:
                 sub_req.state.caller_identity = caller_ident
+            auth_p = getattr(orig_state, "auth_principal", None)
+            if auth_p is not None:
+                sub_req.state.auth_principal = auth_p
         resp = await handlers[handler_key](sub_req)
         raw = bytes(resp.body)
         try:
@@ -1387,6 +1601,69 @@ def build_mcp_and_oauth_routes(
     def _tool_err(payload: dict[str, Any]) -> dict[str, Any]:
         return {"content": [{"type": "text", "text": _compact_json(payload)}], "isError": True}
 
+    def _format_image_tool_result(
+        data: dict[str, Any],
+        *,
+        node_echo: str = "",
+    ) -> dict[str, Any]:
+        b64 = data["data_base64"]
+        mime = str(data.get("mime_type") or "image/png")
+        meta: dict[str, Any] = {
+            "ok": True,
+            "path": data.get("path"),
+            "mime_type": mime,
+            "bytes": data.get("bytes"),
+        }
+        if node_echo:
+            meta["node"] = node_echo
+        w = data.get("width")
+        h = data.get("height")
+        if (
+            isinstance(w, int)
+            and not isinstance(w, bool)
+            and w > 0
+            and isinstance(h, int)
+            and not isinstance(h, bool)
+            and h > 0
+        ):
+            meta["width"] = w
+            meta["height"] = h
+        for extra_k in (
+            "vision_provider",
+            "vision_model",
+            "vision_description",
+            "ocr_engine",
+            "ocr_text",
+            "vision_error",
+        ):
+            if extra_k in data and data[extra_k] is not None:
+                meta[extra_k] = data[extra_k]
+        if isinstance(meta.get("vision_description"), str) and meta["vision_description"]:
+            meta["note"] = (
+                "Image attached as MCP ImageContent with server-side vision_description "
+                "fallback for text-only MCP hosts."
+            )
+        elif "ocr_text" in meta:
+            meta["note"] = (
+                "Image attached as MCP ImageContent with local offline ocr_text "
+                "(visible text only; colors and layout are not analyzed)."
+            )
+        else:
+            meta["note"] = (
+                "Image attached as MCP ImageContent. If your client drops image blocks "
+                "(e.g. Gemini Web), do not guess visual details—call again with ocr=true "
+                "for offline text extraction, configure Vision Fallback in /ui, or ask the "
+                "user to paste the image directly."
+            )
+        text_out = f"[node={node_echo}] {_compact_json(meta)}" if node_echo else _compact_json(meta)
+        return {
+            "content": [
+                {"type": "text", "text": text_out},
+                {"type": "image", "data": b64, "mimeType": mime},
+            ],
+            "isError": False,
+        }
+
     async def _call_mcp_tool(orig_request: Request, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         state = _runtime_state()
         eff_ro = bool(state["read_only"])
@@ -1394,6 +1671,273 @@ def build_mcp_and_oauth_routes(
         eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
         eff_paused = bool(state["writes_paused"])
         eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
+
+        principal = _get_request_principal(orig_request)
+        registered_remote = node_registry.active_remote_node_ids() if node_registry is not None else []
+        visible_remote = _visible_remote_nodes(principal) if registered_remote else []
+        multi_node_visible = bool(registered_remote and visible_remote and principal is not None)
+        echo_node = ""
+
+        # --- Multi-Node ACL, Handle Unwrapping & Remote Routing Boundary ---
+        is_device_tool = (name in _DEVICE_READONLY_TOOLS) or (name in _DEVICE_MUTATING_TOOLS)
+        if is_device_tool and (
+            node_registry is not None
+            or "node" in arguments
+            or multi_node_visible
+            or (
+                name in _HANDLE_PARAM_BY_TOOL
+                and isinstance(arguments.get(_HANDLE_PARAM_BY_TOOL[name]), str)
+                and str(arguments.get(_HANDLE_PARAM_BY_TOOL[name])).startswith("n:")
+            )
+        ):
+            raw_node = arguments.get("node")
+            raw_node_str = str(raw_node).strip() if raw_node is not None and str(raw_node).strip() != "" else None
+
+            # Cross-node job_list(node="*") bounded aggregation (strictly allowed_nodes ∩ online_nodes)
+            if name == "job_list" and raw_node_str == "*":
+                if principal is None:
+                    return _tool_err(dict(mesh_security.GENERIC_NOT_FOUND_PAYLOAD))
+                try:
+                    limit_val = max(1, min(100, int(arguments.get("limit") or 20)))
+                except (TypeError, ValueError):
+                    return _tool_err({"ok": False, "error": "Invalid 'limit' parameter"})
+                agg_jobs: list[dict[str, Any]] = []
+                queried_nodes: list[str] = []
+                node_errors: dict[str, str] = {}
+                caller_ident = getattr(getattr(orig_request, "state", None), "caller_identity", None)
+                caller_meta = {
+                    "auth_type": principal.auth_type,
+                    "subject": principal.subject,
+                    "author": getattr(caller_ident, "author", principal.subject),
+                }
+
+                async def _fetch_one_node(nid: str) -> tuple[str, list[dict[str, Any]] | None, str | None]:
+                    if nid == "local":
+                        st_l, d_l = await _dispatch_internal(
+                            orig_request, "jobs_list", "GET", "/jobs", query_params={"limit": limit_val}
+                        )
+                        if st_l >= 400 or not isinstance(d_l, dict):
+                            return nid, None, str((d_l or {}).get("error") or f"HTTP {st_l}")
+                        out_l = []
+                        for j in d_l.get("jobs") or []:
+                            if isinstance(j, dict):
+                                jc = dict(j)
+                                jc["node"] = "local"
+                                out_l.append(jc)
+                        return nid, out_l, None
+                    if node_broker is None:
+                        return nid, None, "Node broker unavailable"
+                    try:
+                        st_r, d_r = await asyncio.wait_for(
+                            node_broker.invoke_remote(
+                                nid, "job_list", {"limit": limit_val}, caller_meta=caller_meta, timeout_sec=5.0
+                            ),
+                            timeout=5.5,
+                        )
+                        if st_r >= 400 or not isinstance(d_r, dict):
+                            return nid, None, str((d_r or {}).get("error") or f"HTTP {st_r}")
+                        packed = _pack_remote_handles_in_payload(nid, "job_list", d_r)
+                        return nid, list(packed.get("jobs") or []), None
+                    except Exception as exc:
+                        return nid, None, f"Unavailable ({type(exc).__name__})"
+
+                targets: list[str] = []
+                if principal.can_access("local"):
+                    targets.append("local")
+                if node_registry is not None:
+                    for nrec in node_registry.list_nodes(include_revoked=False):
+                        nid = str(nrec.get("node_id") or "")
+                        if nrec.get("status") == "online" and principal.can_access(nid):
+                            targets.append(nid)
+                tasks = [asyncio.create_task(_fetch_one_node(t)) for t in targets[:16]]
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for res_item in results:
+                    if isinstance(res_item, Exception):
+                        continue
+                    nid, jlist, err_s = res_item
+                    queried_nodes.append(nid)
+                    if err_s:
+                        node_errors[nid] = err_s
+                    elif jlist is not None:
+                        agg_jobs.extend(jlist)
+                agg_jobs.sort(key=lambda x: float(x.get("created_at") or 0.0), reverse=True)
+                agg_payload: dict[str, Any] = {
+                    "ok": True,
+                    "node": "*",
+                    "queried_nodes": queried_nodes,
+                    "jobs": agg_jobs[:limit_val],
+                }
+                if node_errors:
+                    agg_payload["node_errors"] = node_errors
+                return {
+                    "content": [{"type": "text", "text": f"[node=*] {_compact_json(agg_payload)}"}],
+                    "structuredContent": agg_payload,
+                    "isError": False,
+                }
+
+            handle_key = _HANDLE_PARAM_BY_TOOL.get(name)
+            packed_val = str(arguments.get(handle_key)).strip() if handle_key and arguments.get(handle_key) is not None else None
+            static_auth_count = (
+                principal.static_authorized_node_count(registered_remote)
+                if principal is not None
+                else 0
+            )
+            require_explicit_node = bool(
+                multi_node_visible
+                and name in _DEVICE_MUTATING_TOOLS
+                and static_auth_count >= 2
+                and not (packed_val and packed_val.startswith("n:"))
+            )
+            try:
+                target_node, unwrapped_id = mesh_security.resolve_target_node_and_handle(
+                    principal,
+                    explicit_node=raw_node_str,
+                    packed_handle=packed_val,
+                    default_node="local",
+                    require_explicit=require_explicit_node,
+                )
+            except mesh_security.NodeNotFoundOrDeniedError:
+                return _tool_err(dict(mesh_security.GENERIC_NOT_FOUND_PAYLOAD))
+            except mesh_security.NodeValidationError as exc:
+                return _tool_err({"ok": False, "error": str(exc)})
+
+            # Clean arguments for dispatch (strip `node`, unwrap handle so Edge never sees `:`)
+            clean_args = {k: v for k, v in arguments.items() if k != "node"}
+            if handle_key and unwrapped_id:
+                clean_args[handle_key] = unwrapped_id
+
+            if target_node != "local":
+                # Hub-first profile & pause gate BEFORE forwarding to Edge!
+                from . import exec_policy as _ep
+
+                act_low = str(clean_args.get("action") or "").strip().lower()
+                is_write_or_exec = False
+                if name == "exec_tool":
+                    etool = str(clean_args.get("tool") or "").strip().lower()
+                    eargs = clean_args.get("args") if isinstance(clean_args.get("args"), list) else []
+                    is_write_or_exec = not _ep._is_tool_call_readonly(etool, [str(x) for x in eargs])
+                    if etool == "shell" and not eff_shell:
+                        return _tool_err(
+                            {
+                                "ok": False,
+                                "status": 403,
+                                "error": "Hub shell execution is disabled (requires Power mode); remote shell blocked before forwarding",
+                            }
+                        )
+                elif name in _DEVICE_MUTATING_TOOLS:
+                    if name == "checkpoints_manage" and act_low in ("list", "diff"):
+                        is_write_or_exec = False
+                    elif name == "proc_manage" and act_low in ("list", "read"):
+                        is_write_or_exec = False
+                    else:
+                        is_write_or_exec = True
+                    if name in ("shell_exec", "proc_manage") and not eff_shell:
+                        return _tool_err(
+                            {
+                                "ok": False,
+                                "status": 403,
+                                "error": "Hub shell/process tools are disabled (requires Power mode); remote call blocked before forwarding",
+                            }
+                        )
+                    if name == "job_submit" and str(clean_args.get("tool") or "").strip().lower() == "shell" and not eff_shell:
+                        return _tool_err(
+                            {
+                                "ok": False,
+                                "status": 403,
+                                "error": "Hub shell jobs are disabled (requires Power mode); remote call blocked before forwarding",
+                            }
+                        )
+                    if name == "desktop_handoff" and not eff_desktop:
+                        return _tool_err(
+                            {
+                                "ok": False,
+                                "status": 403,
+                                "error": "Hub desktop_handoff is disabled; remote call blocked before forwarding",
+                            }
+                        )
+                elif name == "local_http_check":
+                    m_low = str(clean_args.get("method") or "GET").strip().upper()
+                    is_write_or_exec = m_low not in ("GET", "HEAD")
+
+                if is_write_or_exec and eff_ro:
+                    return _tool_err(
+                        {
+                            "ok": False,
+                            "status": 403,
+                            "error": "Hub gateway is in read-only mode (security_profile=readonly); remote write/exec blocked before forwarding",
+                        }
+                    )
+                if is_write_or_exec and eff_paused:
+                    return _tool_err(
+                        {
+                            "ok": False,
+                            "status": 423,
+                            "error": "Hub writes are currently paused from /ui; remote write/exec blocked before forwarding",
+                        }
+                    )
+
+                # Anti-oracle: nonexistent node produces byte-identical 404 to unauthorized node
+                if node_registry is None or node_broker is None or node_registry.get_node(target_node) is None:
+                    return _tool_err(dict(mesh_security.GENERIC_NOT_FOUND_PAYLOAD))
+
+                caller_ident = getattr(getattr(orig_request, "state", None), "caller_identity", None)
+                caller_meta = {
+                    "auth_type": principal.auth_type if principal else "unknown",
+                    "subject": principal.subject if principal else "unknown",
+                    "author": getattr(caller_ident, "author", principal.subject if principal else "unknown"),
+                }
+                progress_cb = getattr(getattr(orig_request, "state", None), "mcp_progress_callback", None)
+                try:
+                    st_rem, data_rem = await node_broker.invoke_remote(
+                        target_node,
+                        name,
+                        clean_args,
+                        caller_meta=caller_meta,
+                        on_progress=progress_cb,
+                    )
+                except Exception as exc:
+                    st_code = int(getattr(exc, "status_code", 502))
+                    return _tool_err({"ok": False, "status": st_code, "node": target_node, "error": str(exc)})
+
+                if name == "files_read_image":
+                    is_err_img = st_rem >= 400 or (data_rem.get("ok") is False)
+                    if not is_err_img and isinstance(data_rem.get("data_base64"), str):
+                        return _format_image_tool_result(data_rem, node_echo=target_node)
+
+                packed_data = _pack_remote_handles_in_payload(target_node, name, data_rem)
+                # Avoid double-wrapping already-MCP-formatted responses from remote mcp_hub_call
+                if name == "mcp_hub_call" and isinstance(packed_data, dict) and isinstance(packed_data.get("content"), list):
+                    out_mc = dict(packed_data)
+                    content_list = list(out_mc["content"])
+                    if content_list and isinstance(content_list[0], dict) and content_list[0].get("type") == "text":
+                        c0 = dict(content_list[0])
+                        c0["text"] = f"[node={target_node}] {c0.get('text', '')}"
+                        content_list[0] = c0
+                    else:
+                        content_list.insert(0, {"type": "text", "text": f"[node={target_node}]"})
+                    out_mc["content"] = content_list
+                    if isinstance(out_mc.get("structuredContent"), dict):
+                        sc = dict(out_mc["structuredContent"])
+                        sc["node"] = target_node
+                        out_mc["structuredContent"] = sc
+                    out_mc.setdefault("isError", st_rem >= 400)
+                    return out_mc
+
+                if isinstance(packed_data, dict):
+                    packed_data["node"] = target_node
+                is_err_rem = st_rem >= 400 or (packed_data.get("ok") is False)
+                res_rem: dict[str, Any] = {
+                    "content": [{"type": "text", "text": f"[node={target_node}] {_compact_json(packed_data)}"}],
+                    "isError": is_err_rem,
+                }
+                if not is_err_rem:
+                    res_rem["structuredContent"] = packed_data
+                return res_rem
+
+            # Local target: pass stripped arguments onward and echo [node=local] if multi-node visible
+            arguments = clean_args
+            if multi_node_visible:
+                echo_node = "local"
 
         if name == "workspace_spec":
             qp_spec: dict[str, Any] = {"caller": "mcp"}
@@ -1444,60 +1988,7 @@ def build_mcp_and_oauth_routes(
             st, data = await _dispatch_internal(orig_request, "files_read_image", "POST", "/v1/files/read_image", json_body=arguments)
             is_err = st >= 400 or (data.get("ok") is False)
             if not is_err and isinstance(data.get("data_base64"), str):
-                b64 = data["data_base64"]
-                mime = str(data.get("mime_type") or "image/png")
-                meta: dict[str, Any] = {
-                    "ok": True,
-                    "path": data.get("path"),
-                    "mime_type": mime,
-                    "bytes": data.get("bytes"),
-                }
-                w = data.get("width")
-                h = data.get("height")
-                if (
-                    isinstance(w, int)
-                    and not isinstance(w, bool)
-                    and w > 0
-                    and isinstance(h, int)
-                    and not isinstance(h, bool)
-                    and h > 0
-                ):
-                    meta["width"] = w
-                    meta["height"] = h
-                for extra_k in (
-                    "vision_provider",
-                    "vision_model",
-                    "vision_description",
-                    "ocr_engine",
-                    "ocr_text",
-                    "vision_error",
-                ):
-                    if extra_k in data and data[extra_k] is not None:
-                        meta[extra_k] = data[extra_k]
-                if isinstance(meta.get("vision_description"), str) and meta["vision_description"]:
-                    meta["note"] = (
-                        "Image attached as MCP ImageContent with server-side vision_description "
-                        "fallback for text-only MCP hosts."
-                    )
-                elif "ocr_text" in meta:
-                    meta["note"] = (
-                        "Image attached as MCP ImageContent with local offline ocr_text "
-                        "(visible text only; colors and layout are not analyzed)."
-                    )
-                else:
-                    meta["note"] = (
-                        "Image attached as MCP ImageContent. If your client drops image blocks "
-                        "(e.g. Gemini Web), do not guess visual details—call again with ocr=true "
-                        "for offline text extraction, configure Vision Fallback in /ui, or ask the "
-                        "user to paste the image directly."
-                    )
-                return {
-                    "content": [
-                        {"type": "text", "text": _compact_json(meta)},
-                        {"type": "image", "data": b64, "mimeType": mime},
-                    ],
-                    "isError": False,
-                }
+                return _format_image_tool_result(data, node_echo=echo_node)
         elif name == "files_patch":
             if "files" in arguments and "files_patch_multi" in handlers:
                 st, data = await _dispatch_internal(orig_request, "files_patch_multi", "POST", "/v1/files/patch_multi", json_body=arguments)
@@ -1675,7 +2166,7 @@ def build_mcp_and_oauth_routes(
                 q_val = arguments.get("query") if "query" in arguments else arguments.get("q")
                 if q_val is not None and str(q_val).strip():
                     qp_mem["q"] = str(q_val).strip()
-                for k in ("scope", "kind", "tag", "author", "status"):
+                for k in ("scope", "kind", "tag", "author", "status", "node"):
                     if k in arguments and arguments[k] is not None and str(arguments[k]).strip():
                         qp_mem[k] = str(arguments[k]).strip()
                 if "pinned" in arguments and arguments["pinned"] is not None:
@@ -1708,7 +2199,7 @@ def build_mcp_and_oauth_routes(
                     return _tool_err({"ok": False, "error": "memory_save handler not registered"})
                 body_save = {
                     k: arguments[k]
-                    for k in ("title", "content", "summary", "scope", "kind", "tags", "id", "supersede_id", "ttl_hours", "pinned")
+                    for k in ("title", "content", "summary", "scope", "kind", "tags", "id", "supersede_id", "ttl_hours", "pinned", "node", "visibility")
                     if k in arguments and arguments[k] is not None
                 }
                 st, data = await _dispatch_internal(orig_request, "memory_save", "POST", "/v1/memory", json_body=body_save)
@@ -1737,7 +2228,7 @@ def build_mcp_and_oauth_routes(
                 if "collab_posts_list" not in handlers:
                     return _tool_err({"ok": False, "error": "collab_posts_list handler not registered"})
                 qp_c: dict[str, Any] = {}
-                for k in ("scope", "thread_id", "kind"):
+                for k in ("scope", "thread_id", "kind", "node"):
                     if k in arguments and arguments[k] is not None and str(arguments[k]).strip():
                         qp_c[k] = str(arguments[k]).strip()
                 if "since_seq" in arguments and arguments["since_seq"] is not None:
@@ -1766,7 +2257,11 @@ def build_mcp_and_oauth_routes(
             elif act == "leases":
                 if "collab_leases_list" not in handlers:
                     return _tool_err({"ok": False, "error": "collab_leases_list handler not registered"})
-                qp_l = {"include_expired": "1"} if arguments.get("include_expired") else {}
+                qp_l: dict[str, Any] = {}
+                if arguments.get("include_expired"):
+                    qp_l["include_expired"] = "1"
+                if arguments.get("node") is not None and str(arguments["node"]).strip():
+                    qp_l["node"] = str(arguments["node"]).strip()
                 st, data = await _dispatch_internal(orig_request, "collab_leases_list", "GET", "/v1/collab/leases", query_params=qp_l or None)
             elif act == "post":
                 if eff_ro:
@@ -1775,7 +2270,7 @@ def build_mcp_and_oauth_routes(
                     return _tool_err({"ok": False, "error": "collab_posts_create handler not registered"})
                 body_p = {
                     k: arguments[k]
-                    for k in ("body", "scope", "thread_id", "kind", "to_author", "refs", "worktree_path", "branch", "ttl_hours")
+                    for k in ("body", "scope", "thread_id", "kind", "to_author", "refs", "worktree_path", "branch", "ttl_hours", "node", "visibility")
                     if k in arguments and arguments[k] is not None
                 }
                 st, data = await _dispatch_internal(orig_request, "collab_posts_create", "POST", "/v1/collab/posts", json_body=body_p)
@@ -1786,7 +2281,7 @@ def build_mcp_and_oauth_routes(
                     return _tool_err({"ok": False, "error": "collab_leases_claim handler not registered"})
                 body_cl = {
                     k: arguments[k]
-                    for k in ("paths", "ttl_sec", "thread_id", "worktree_path", "note", "takeover")
+                    for k in ("paths", "ttl_sec", "thread_id", "worktree_path", "note", "takeover", "node")
                     if k in arguments and arguments[k] is not None
                 }
                 st, data = await _dispatch_internal(orig_request, "collab_leases_claim", "POST", "/v1/collab/leases", json_body=body_cl)
@@ -1850,7 +2345,10 @@ def build_mcp_and_oauth_routes(
             return _tool_err({"ok": False, "error": f"Unknown tool: {name}"})
 
         is_err = st >= 400 or (data.get("ok") is False)
-        text = _compact_json(data)
+        if echo_node and isinstance(data, dict):
+            data = dict(data)
+            data["node"] = echo_node
+        text = f"[node={echo_node}] {_compact_json(data)}" if echo_node else _compact_json(data)
         res: dict[str, Any] = {
             "content": [{"type": "text", "text": text}],
             "isError": is_err,
@@ -1859,7 +2357,11 @@ def build_mcp_and_oauth_routes(
             res["structuredContent"] = data
         return res
 
-    def _build_initialize_instructions(st: dict[str, Any]) -> str:
+    def _build_initialize_instructions(
+        st: dict[str, Any],
+        *,
+        principal: mesh_security.AuthPrincipal | None = None,
+    ) -> str:
         eff_ws = st["workspace_root"]
         eff_ro = bool(st["read_only"])
         eff_shell = bool(st["allow_shell"]) and not eff_ro
@@ -1877,6 +2379,10 @@ def build_mcp_and_oauth_routes(
             dialect_str = "Linux bash/sh"
 
         parts: list[str] = [f"GemBridge local workspace MCP gateway for {eff_ws} ({dialect_str})."]
+
+        roster_seg = _build_node_roster_segment(principal)
+        if roster_seg:
+            parts.append(roster_seg)
 
         raw_mounts = st.get("mount_aliases")
         mount_labels: list[str] = []
@@ -1975,7 +2481,18 @@ def build_mcp_and_oauth_routes(
                 parts.append(
                     "Use collab_board quietly for cross-client handoffs, findings, and advisory leases."
                 )
-        beacon = st.get("handoff_beacon")
+        get_beacon_fn = st.get("get_handoff_beacon")
+        if callable(get_beacon_fn):
+            try:
+                beacon = get_beacon_fn(principal)
+            except Exception:
+                beacon = None
+        else:
+            beacon = st.get("handoff_beacon")
+        if isinstance(beacon, dict):
+            b_node = str(beacon.get("handoff_node_id") or beacon.get("last_node_id") or "local").strip() or "local"
+            if principal is not None and not principal.can_access(b_node):
+                beacon = None
         if isinstance(beacon, dict):
             if beacon.get("has_handoff") and beacon.get("handoff_seq"):
                 h_seq = beacon["handoff_seq"]
@@ -2033,6 +2550,8 @@ def build_mcp_and_oauth_routes(
                     return 0
                 if seg.startswith(("Active handoff available", "Recent local activity detected")):
                     return 0
+                if seg.startswith("Nodes: "):
+                    return 1
                 if "external memory" in seg.lower() or "auto-promote to background hub_* jobs" in seg:
                     return 1
                 if seg.startswith(("Edit with files_patch", "Orient in 1 call")):
@@ -2077,17 +2596,19 @@ def build_mcp_and_oauth_routes(
             _remember_issued_session(session_id)
             _remember_session_client_name(orig_request, session_id, params)
             st = _runtime_state()
+            principal = _get_request_principal(orig_request)
             result = {
                 "protocolVersion": neg_ver,
                 "capabilities": {"tools": {"listChanged": True}},
                 "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
-                "instructions": _build_initialize_instructions(st),
+                "instructions": _build_initialize_instructions(st, principal=principal),
             }
             return ({"jsonrpc": "2.0", "id": req_id, "result": result} if has_id else None), session_id, neg_ver
 
         if method == "tools/list":
             st = _runtime_state()
-            eff_defs = _build_effective_tool_defs(st)
+            principal = _get_request_principal(orig_request)
+            eff_defs = _build_effective_tool_defs(st, principal=principal)
             return ({"jsonrpc": "2.0", "id": req_id, "result": {"tools": eff_defs}} if has_id else None), None, None
 
         if method == "tools/call":
@@ -2286,6 +2807,16 @@ def build_mcp_and_oauth_routes(
                 interval_s = 3.0
 
             async def _sse_progress_stream():
+                remote_prog_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
+
+                async def _on_remote_progress(pframe: dict[str, Any]) -> None:
+                    try:
+                        remote_prog_q.put_nowait(dict(pframe))
+                    except asyncio.QueueFull:
+                        pass
+
+                if hasattr(request, "state"):
+                    request.state.mcp_progress_callback = _on_remote_progress
                 task = asyncio.create_task(_handle_jsonrpc_message(request, payload))
                 step = 0
                 try:
@@ -2293,9 +2824,38 @@ def build_mcp_and_oauth_routes(
                         if shutdown_event is not None and shutdown_event.is_set():
                             task.cancel()
                             break
-                        done_set, _ = await asyncio.wait({task}, timeout=interval_s)
-                        if done_set:
+                        prog_get = asyncio.create_task(remote_prog_q.get())
+                        done_set, pending_set = await asyncio.wait(
+                            {task, prog_get},
+                            timeout=interval_s,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if prog_get not in done_set:
+                            prog_get.cancel()
+                            try:
+                                await prog_get
+                            except BaseException:
+                                pass
+                        if task in done_set:
                             break
+                        if prog_get in done_set:
+                            pframe = prog_get.result()
+                            step += 1
+                            p_val = pframe.get("progress", step)
+                            p_msg = str(pframe.get("message") or f"Running {tool_label}...")[:240]
+                            note = {
+                                "jsonrpc": "2.0",
+                                "method": "notifications/progress",
+                                "params": {
+                                    "progressToken": progress_token,
+                                    "progress": p_val,
+                                    "message": p_msg,
+                                },
+                            }
+                            if "total" in pframe and pframe["total"] is not None:
+                                note["params"]["total"] = pframe["total"]
+                            yield f"event: message\ndata: {_compact_json(note)}\n\n"
+                            continue
                         if await request.is_disconnected():
                             task.cancel()
                             break

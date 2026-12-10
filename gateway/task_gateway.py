@@ -50,6 +50,7 @@ from . import exec_policy
 from . import file_ops
 from . import jobs_store
 from . import mcp_server
+from . import node_router
 from . import rest_routes
 from . import security
 from . import ui_bridge
@@ -174,6 +175,7 @@ def create_app(
     ctx = init_context(home_dir=home_dir, env_overrides=env_overrides)
     rest_routes_list, mcp_handlers = build_rest_routes(ctx)
     ui_routes_list = build_ui_bridge(ctx)
+    hub_node_routes = node_router.build_hub_node_routes(ctx)
 
     mcp_oauth_routes = mcp_server.build_mcp_and_oauth_routes(
         oauth_store=ctx.oauth_store,
@@ -196,6 +198,8 @@ def create_app(
         shutdown_event=ctx.shutdown_event,
         notification_hub=ctx.notify_hub,
         handlers=mcp_handlers,
+        node_registry=ctx.node_registry,
+        node_broker=ctx.node_broker,
     )
 
     @asynccontextmanager
@@ -204,11 +208,19 @@ def create_app(
         bind_loop = getattr(ctx.mcp_hub, "bind_loop", None)
         if callable(bind_loop):
             bind_loop(asyncio.get_running_loop())
+        if ctx.node_registry is not None:
+            if ctx.node_registry.has_registered_remote_nodes():
+                node_router.assert_single_worker_hub()
+            ctx.node_registry.start_background_flush()
         try:
             yield
         finally:
             ctx.shutdown_event.set()
             ctx.notify_hub.close_all()
+            if ctx.node_broker is not None:
+                await ctx.node_broker.close()
+            if ctx.node_registry is not None:
+                await asyncio.to_thread(ctx.node_registry.close)
             await asyncio.to_thread(ctx.procs.close_all)
             await ctx.mcp_hub.close_all()
             with ctx.jobs_lock:
@@ -223,7 +235,7 @@ def create_app(
                 await asyncio.to_thread(ctx.collab.close)
             ctx.flush_and_close_log_handles()
 
-    routes = [*rest_routes_list, *mcp_oauth_routes, *ui_routes_list]
+    routes = [*rest_routes_list, *mcp_oauth_routes, *ui_routes_list, *hub_node_routes]
     starlette_app = Starlette(
         debug=False,
         routes=routes,
@@ -231,6 +243,7 @@ def create_app(
         middleware=[Middleware(_SetupGateMiddleware, ctx=ctx)],
     )
     starlette_app.state.ctx = ctx
+    starlette_app.state.mcp_handlers = mcp_handlers
     return starlette_app
 
 

@@ -30,9 +30,42 @@ import time
 from typing import Any, Callable
 
 from . import config as cfg
+from . import mesh_security
 from .memory_store import _clip_text, _estimate_tokens, normalize_scope
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+VALID_VISIBILITIES = ("global", "node", "private")
+
+
+def _build_collab_visibility_sql(
+    principal: Any | None,
+    *,
+    alias: str = "",
+    has_visibility: bool = True,
+) -> tuple[str, list[Any]]:
+    if principal is None:
+        return "", []
+    p = f"{alias}." if alias else ""
+    if principal.has_wildcard():
+        if not has_visibility or getattr(principal, "auth_type", "") == "local_ui":
+            return "", []
+        return f"({p}visibility != 'private' OR {p}author_subject = ?)", [str(principal.subject)]
+    allowed = [
+        n
+        for n in getattr(principal, "allowed_nodes", ())
+        if n == "local" or mesh_security.is_valid_remote_node_id(n)
+    ]
+    if not allowed:
+        return "1 = 0", []
+    ph = ",".join("?" for _ in allowed)
+    if has_visibility:
+        sql = (
+            f"({p}visibility = 'global' "
+            f"OR ({p}visibility = 'node' AND {p}node_id IN ({ph})) "
+            f"OR ({p}visibility = 'private' AND {p}author_subject = ? AND {p}node_id IN ({ph})))"
+        )
+        return sql, [*allowed, str(principal.subject), *allowed]
+    return f"{p}node_id IN ({ph})", list(allowed)
 
 VALID_POST_KINDS: tuple[str, ...] = ("handoff", "finding", "question", "directive", "claim", "done")
 VALID_TRUST_TIERS: tuple[str, ...] = ("human", "agent")
@@ -185,11 +218,24 @@ class CollabStore:
                             worktree_path TEXT NOT NULL DEFAULT '',
                             branch TEXT NOT NULL DEFAULT '',
                             body TEXT NOT NULL,
+                            node_id TEXT NOT NULL DEFAULT 'local',
+                            visibility TEXT NOT NULL DEFAULT 'node',
+                            author_subject TEXT NOT NULL DEFAULT '',
+                            author_scope TEXT NOT NULL DEFAULT '',
                             created_at REAL NOT NULL,
                             expires_at REAL NOT NULL
                         )
                         """
                     )
+                    pcols = {row[1] for row in conn.execute("PRAGMA table_info(collab_posts)").fetchall()}
+                    if "node_id" not in pcols:
+                        conn.execute("ALTER TABLE collab_posts ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local'")
+                    if "visibility" not in pcols:
+                        conn.execute("ALTER TABLE collab_posts ADD COLUMN visibility TEXT NOT NULL DEFAULT 'node'")
+                    if "author_subject" not in pcols:
+                        conn.execute("ALTER TABLE collab_posts ADD COLUMN author_subject TEXT NOT NULL DEFAULT ''")
+                    if "author_scope" not in pcols:
+                        conn.execute("ALTER TABLE collab_posts ADD COLUMN author_scope TEXT NOT NULL DEFAULT ''")
                     conn.execute(
                         """
                         CREATE INDEX IF NOT EXISTS idx_collab_posts_scope_seq
@@ -220,11 +266,18 @@ class CollabStore:
                             owner_author TEXT NOT NULL,
                             thread_id TEXT NOT NULL DEFAULT '',
                             note TEXT NOT NULL DEFAULT '',
+                            node_id TEXT NOT NULL DEFAULT 'local',
+                            lease_epoch INTEGER NOT NULL DEFAULT 0,
                             acquired_at REAL NOT NULL,
                             lease_until REAL NOT NULL
                         )
                         """
                     )
+                    lcols = {row[1] for row in conn.execute("PRAGMA table_info(file_leases)").fetchall()}
+                    if "node_id" not in lcols:
+                        conn.execute("ALTER TABLE file_leases ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local'")
+                    if "lease_epoch" not in lcols:
+                        conn.execute("ALTER TABLE file_leases ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0")
                     conn.execute(
                         """
                         CREATE INDEX IF NOT EXISTS idx_file_leases_path
@@ -256,10 +309,14 @@ class CollabStore:
                             summary TEXT NOT NULL DEFAULT '',
                             ok INTEGER NOT NULL DEFAULT 1,
                             checkpoint_id TEXT NOT NULL DEFAULT '',
+                            node_id TEXT NOT NULL DEFAULT 'local',
                             created_at REAL NOT NULL
                         )
                         """
                     )
+                    acols = {row[1] for row in conn.execute("PRAGMA table_info(activity_trail)").fetchall()}
+                    if "node_id" not in acols:
+                        conn.execute("ALTER TABLE activity_trail ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local'")
                     conn.execute(
                         """
                         CREATE INDEX IF NOT EXISTS idx_activity_scope_seq
@@ -376,6 +433,10 @@ class CollabStore:
             "worktree_path": str(row["worktree_path"]),
             "branch": str(row["branch"]),
             "body": str(row["body"]),
+            "node_id": str(row["node_id"] or "local") if "node_id" in row.keys() else "local",
+            "visibility": str(row["visibility"] or "node") if "visibility" in row.keys() else "node",
+            "author_subject": str(row["author_subject"] or "") if "author_subject" in row.keys() else "",
+            "author_scope": str(row["author_scope"] or "") if "author_scope" in row.keys() else "",
             "created_at": float(row["created_at"]),
             "expires_at": float(row["expires_at"]),
         }
@@ -393,6 +454,8 @@ class CollabStore:
             "owner_author": str(row["owner_author"]),
             "thread_id": str(row["thread_id"]),
             "note": str(row["note"]),
+            "node_id": str(row["node_id"] or "local") if "node_id" in row.keys() else "local",
+            "lease_epoch": int(row["lease_epoch"] or 0) if "lease_epoch" in row.keys() else 0,
             "acquired_at": float(row["acquired_at"]),
             "lease_until": until,
             "remaining_sec": rem,
@@ -414,6 +477,11 @@ class CollabStore:
         worktree_path: str = "",
         branch: str = "",
         ttl_hours: float | None = None,
+        node_id: str = "local",
+        visibility: str = "node",
+        author_subject: str = "",
+        author_scope: str = "",
+        global_write: bool = False,
     ) -> dict[str, Any]:
         """Append a collaboration post to the board with TTL, secret guard, and directive protection."""
         if not isinstance(body, str) or not body.strip():
@@ -425,6 +493,15 @@ class CollabStore:
             raise ValueError(f"trust_tier must be one of {VALID_TRUST_TIERS}")
         if clean_kind == "directive" and trust_tier != "human":
             raise PermissionError("Only local /ui human actions can post 'directive' messages")
+        clean_vis = (visibility or "node").strip().lower()
+        if clean_vis not in VALID_VISIBILITIES:
+            raise ValueError(f"visibility must be one of {VALID_VISIBILITIES}")
+        clean_node = mesh_security.validate_target_node_id(node_id or "local")
+        eff_global_write = bool(global_write) or (trust_tier == "human")
+        if clean_vis == "global" and not eff_global_write:
+            raise PermissionError("Writing visibility='global' collab post requires global_write permission")
+        clean_author_subject = str(author_subject or principal_id or "").strip()[:MAX_PRINCIPAL_CHARS]
+        clean_author_scope = str(author_scope or "").strip()[:128]
 
         clean_scope = normalize_scope(scope, allow_empty=False)
         clean_thread = self._normalize_thread_id(thread_id, default="default")
@@ -493,8 +570,10 @@ class CollabStore:
                         """
                         INSERT INTO collab_posts (
                             thread_id, scope, kind, author, principal_id, trust_tier,
-                            to_author, refs_json, worktree_path, branch, body, created_at, expires_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            to_author, refs_json, worktree_path, branch, body,
+                            node_id, visibility, author_subject, author_scope,
+                            created_at, expires_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             clean_thread,
@@ -508,6 +587,10 @@ class CollabStore:
                             clean_wt,
                             clean_branch,
                             clean_body,
+                            clean_node,
+                            clean_vis,
+                            clean_author_subject,
+                            clean_author_scope,
                             now,
                             expires_at,
                         ),
@@ -549,6 +632,8 @@ class CollabStore:
         kind: str = "",
         since_seq: int = 0,
         limit: int = 30,
+        node_id: str = "",
+        principal: Any | None = None,
     ) -> dict[str, Any]:
         """Read collaboration posts incrementally (`since_seq > 0`) or fetch latest window."""
         norm_scope = normalize_scope(scope, allow_empty=True)
@@ -578,6 +663,13 @@ class CollabStore:
             if eff_since > 0:
                 filters.append("seq > ?")
                 params.append(eff_since)
+            if node_id and node_id.strip():
+                filters.append("node_id = ?")
+                params.append(mesh_security.validate_target_node_id(node_id))
+            vis_sql, vis_params = _build_collab_visibility_sql(principal, has_visibility=True)
+            if vis_sql:
+                filters.append(vis_sql)
+                params.extend(vis_params)
 
             where_sql = " AND ".join(filters)
             if eff_since > 0:
@@ -605,6 +697,9 @@ class CollabStore:
             if norm_scope:
                 th_filters.append("scope = ?")
                 th_params.append(norm_scope)
+            if vis_sql:
+                th_filters.append(vis_sql)
+                th_params.extend(vis_params)
             th_rows = conn.execute(
                 f"""
                 SELECT thread_id, scope, COUNT(*) AS post_count,
@@ -638,7 +733,13 @@ class CollabStore:
         finally:
             conn.close()
 
-    def list_threads(self, *, scope: str = "", limit: int = 20) -> dict[str, Any]:
+    def list_threads(
+        self,
+        *,
+        scope: str = "",
+        limit: int = 20,
+        principal: Any | None = None,
+    ) -> dict[str, Any]:
         """List active collaboration threads ordered by most recent post."""
         norm_scope = normalize_scope(scope, allow_empty=True)
         eff_limit = max(1, min(100, int(limit)))
@@ -647,11 +748,15 @@ class CollabStore:
         conn = self._connect()
         try:
             self._prune_expired_posts_if_any(conn, now)
-            filters = ["expires_at > ?"]
+            filters = ["p.expires_at > ?"]
             params: list[Any] = [now]
             if norm_scope:
-                filters.append("scope = ?")
+                filters.append("p.scope = ?")
                 params.append(norm_scope)
+            vis_sql, vis_params = _build_collab_visibility_sql(principal, alias="p", has_visibility=True)
+            if vis_sql:
+                filters.append(vis_sql)
+                params.extend(vis_params)
             where_sql = " AND ".join(filters)
 
             rows = conn.execute(
@@ -707,6 +812,8 @@ class CollabStore:
         worktree_path: str = "",
         note: str = "",
         takeover: bool = False,
+        node_id: str = "local",
+        lease_epoch: int = 0,
     ) -> dict[str, Any]:
         """Claim or renew advisory file/directory leases atomically.
 
@@ -761,6 +868,8 @@ class CollabStore:
         clean_wt = clean_wt[:MAX_PATH_CHARS]
         clean_note = clean_note[:MAX_NOTE_CHARS]
 
+        clean_lease_node = mesh_security.validate_target_node_id(node_id or "local")
+        eff_lease_epoch = max(0, int(lease_epoch or 0))
         now = time.time()
         lease_until = now + float(eff_ttl)
 
@@ -769,9 +878,12 @@ class CollabStore:
             try:
                 conn.execute("BEGIN IMMEDIATE;")
                 try:
-                    # Always prune expired leases first
+                    # Always prune expired leases first, then scope strictly to target node_id
                     conn.execute("DELETE FROM file_leases WHERE lease_until <= ?", (now,))
-                    active_rows = conn.execute("SELECT * FROM file_leases").fetchall()
+                    active_rows = conn.execute(
+                        "SELECT * FROM file_leases WHERE node_id = ?",
+                        (clean_lease_node,),
+                    ).fetchall()
                     active_list = [dict(r) for r in active_rows]
 
                     claimed: list[dict[str, Any]] = []
@@ -852,8 +964,8 @@ class CollabStore:
                                 INSERT INTO file_leases (
                                     lease_id, path_key, is_prefix, worktree_path,
                                     owner_principal, owner_author, thread_id, note,
-                                    acquired_at, lease_until
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    node_id, lease_epoch, acquired_at, lease_until
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 (
                                     lid,
@@ -864,6 +976,8 @@ class CollabStore:
                                     clean_author,
                                     clean_thread,
                                     clean_note,
+                                    clean_lease_node,
+                                    eff_lease_epoch,
                                     now,
                                     lease_until,
                                 ),
@@ -977,19 +1091,35 @@ class CollabStore:
             finally:
                 conn.close()
 
-    def list_leases(self, *, include_expired: bool = False) -> dict[str, Any]:
+    def list_leases(
+        self,
+        *,
+        include_expired: bool = False,
+        node_id: str = "",
+        principal: Any | None = None,
+    ) -> dict[str, Any]:
         """List active (or all, when include_expired=True) advisory file leases."""
         now = time.time()
         conn = self._connect()
         try:
+            filters: list[str] = []
+            params: list[Any] = []
             if not include_expired:
                 self._prune_expired_leases_if_any(conn, now)
-                rows = conn.execute(
-                    "SELECT * FROM file_leases WHERE lease_until > ? ORDER BY acquired_at DESC",
-                    (now,),
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM file_leases ORDER BY acquired_at DESC").fetchall()
+                filters.append("lease_until > ?")
+                params.append(now)
+            if node_id and node_id.strip():
+                filters.append("node_id = ?")
+                params.append(mesh_security.validate_target_node_id(node_id))
+            vis_sql, vis_params = _build_collab_visibility_sql(principal, has_visibility=False)
+            if vis_sql:
+                filters.append(vis_sql)
+                params.extend(vis_params)
+            where_sql = (" WHERE " + " AND ".join(filters)) if filters else ""
+            rows = conn.execute(
+                f"SELECT * FROM file_leases{where_sql} ORDER BY acquired_at DESC",
+                tuple(params),
+            ).fetchall()
             items = [self._lease_row_to_dict(r, now) for r in rows]
             return {"items": items, "count": len(items)}
         finally:
@@ -1068,7 +1198,13 @@ class CollabStore:
             finally:
                 conn.close()
 
-    def get_resume_bundle(self, *, scope: str = "", thread_id: str = "") -> dict[str, Any]:
+    def get_resume_bundle(
+        self,
+        *,
+        scope: str = "",
+        thread_id: str = "",
+        principal: Any | None = None,
+    ) -> dict[str, Any]:
         """Assemble a cross-client resume bundle: latest handoff + recent 5 posts + active leases."""
         norm_scope = normalize_scope(scope, allow_empty=True)
         clean_thread = self._normalize_thread_id(thread_id, default="") if (thread_id and thread_id.strip()) else ""
@@ -1087,6 +1223,10 @@ class CollabStore:
             if clean_thread:
                 filters.append("thread_id = ?")
                 params.append(clean_thread)
+            p_vis_sql, p_vis_params = _build_collab_visibility_sql(principal, has_visibility=True)
+            if p_vis_sql:
+                filters.append(p_vis_sql)
+                params.extend(p_vis_params)
             where_sql = " AND ".join(filters)
 
             handoff_row = conn.execute(
@@ -1120,18 +1260,23 @@ class CollabStore:
             ).fetchall()
             recent_rows = list(reversed(recent_rows))
 
+            l_vis_sql, l_vis_params = _build_collab_visibility_sql(principal, has_visibility=False)
+            l_where = f"lease_until > ? AND {l_vis_sql}" if l_vis_sql else "lease_until > ?"
             lease_rows = conn.execute(
-                "SELECT * FROM file_leases WHERE lease_until > ? ORDER BY acquired_at DESC",
-                (now,),
+                f"SELECT * FROM file_leases WHERE {l_where} ORDER BY acquired_at DESC",
+                (now, *l_vis_params),
             ).fetchall()
 
             max_seq = int(
                 conn.execute(
-                    "SELECT COALESCE(MAX(seq), 0) FROM collab_posts WHERE expires_at > ?", (now,)
+                    f"SELECT COALESCE(MAX(seq), 0) FROM collab_posts WHERE {where_sql}",
+                    tuple(params),
                 ).fetchone()[0]
             )
 
-            recent_activity = self._fetch_recent_activity_conn(conn, scope=norm_scope, limit=10, max_age_hours=24.0, now=now)
+            recent_activity = self._fetch_recent_activity_conn(
+                conn, scope=norm_scope, limit=10, max_age_hours=24.0, now=now, principal=principal
+            )
 
             return {
                 "scope": norm_scope or "all",
@@ -1147,7 +1292,13 @@ class CollabStore:
         finally:
             conn.close()
 
-    def get_spec_summary(self, *, project: str = "", max_tokens: int = 180) -> dict[str, Any]:
+    def get_spec_summary(
+        self,
+        *,
+        project: str = "",
+        max_tokens: int = 180,
+        principal: Any | None = None,
+    ) -> dict[str, Any]:
         """Compact Turn-0 summary (latest 2 active handoffs/directives + active lease count)."""
         budget = max(40, int(max_tokens))
         proj_scope = normalize_scope(project, allow_empty=True) if (project and project.strip()) else ""
@@ -1165,24 +1316,33 @@ class CollabStore:
                 scope_clause = "scope = 'global'"
                 scope_params = ()
 
+            p_vis_sql, p_vis_params = _build_collab_visibility_sql(principal, has_visibility=True)
+            p_vis_clause = f" AND {p_vis_sql}" if p_vis_sql else ""
+            l_vis_sql, l_vis_params = _build_collab_visibility_sql(principal, has_visibility=False)
+            l_vis_clause = f" AND {l_vis_sql}" if l_vis_sql else ""
+
             # Prioritize latest human directive + latest handoff (max 2 total)
             rows = conn.execute(
                 f"""
                 SELECT * FROM collab_posts
-                WHERE expires_at > ? AND {scope_clause}
+                WHERE expires_at > ? AND {scope_clause}{p_vis_clause}
                   AND ((kind = 'directive' AND trust_tier = 'human') OR kind = 'handoff')
                 ORDER BY CASE WHEN kind = 'directive' AND trust_tier = 'human' THEN 0 ELSE 1 END, seq DESC
                 LIMIT 2
                 """,
-                (now, *scope_params),
+                (now, *scope_params, *p_vis_params),
             ).fetchall()
 
             active_leases_count = int(
-                conn.execute("SELECT COUNT(*) FROM file_leases WHERE lease_until > ?", (now,)).fetchone()[0]
+                conn.execute(
+                    f"SELECT COUNT(*) FROM file_leases WHERE lease_until > ?{l_vis_clause}",
+                    (now, *l_vis_params),
+                ).fetchone()[0]
             )
             max_seq = int(
                 conn.execute(
-                    "SELECT COALESCE(MAX(seq), 0) FROM collab_posts WHERE expires_at > ?", (now,)
+                    f"SELECT COALESCE(MAX(seq), 0) FROM collab_posts WHERE expires_at > ?{p_vis_clause}",
+                    (now, *p_vis_params),
                 ).fetchone()[0]
             )
 
@@ -1215,6 +1375,7 @@ class CollabStore:
                 limit=4,
                 max_age_hours=24.0,
                 now=now,
+                principal=principal,
             )
             compact_act: list[dict[str, Any]] = []
             for act in recent_act:
@@ -1277,6 +1438,7 @@ class CollabStore:
             "summary": str(row["summary"] or ""),
             "ok": bool(row["ok"]),
             "checkpoint_id": str(row["checkpoint_id"] or ""),
+            "node_id": str(row["node_id"] or "local") if "node_id" in row.keys() else "local",
             "created_at": float(row["created_at"]),
         }
 
@@ -1288,20 +1450,25 @@ class CollabStore:
         limit: int = 8,
         max_age_hours: float = 24.0,
         now: float | None = None,
+        principal: Any | None = None,
     ) -> list[dict[str, Any]]:
         eff_now = time.time() if now is None else now
         cutoff = eff_now - max(1.0, float(max_age_hours)) * 3600.0
         eff_limit = max(1, min(50, int(limit or 8)))
+        filters = ["created_at >= ?"]
+        params: list[Any] = [cutoff]
         if scope and scope != "global":
-            rows = conn.execute(
-                "SELECT * FROM activity_trail WHERE created_at >= ? AND scope IN ('global', ?) ORDER BY seq DESC LIMIT ?",
-                (cutoff, scope, eff_limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM activity_trail WHERE created_at >= ? ORDER BY seq DESC LIMIT ?",
-                (cutoff, eff_limit),
-            ).fetchall()
+            filters.append("scope IN ('global', ?)")
+            params.append(scope)
+        a_vis_sql, a_vis_params = _build_collab_visibility_sql(principal, has_visibility=False)
+        if a_vis_sql:
+            filters.append(a_vis_sql)
+            params.extend(a_vis_params)
+        where_sql = " AND ".join(filters)
+        rows = conn.execute(
+            f"SELECT * FROM activity_trail WHERE {where_sql} ORDER BY seq DESC LIMIT ?",
+            (*params, eff_limit),
+        ).fetchall()
         return [self._activity_row_to_dict(r) for r in reversed(rows)]
 
     def record_activity(
@@ -1315,12 +1482,17 @@ class CollabStore:
         summary: str = "",
         ok: bool = True,
         checkpoint_id: str = "",
+        node_id: str = "local",
     ) -> None:
         """Record a lightweight factual breadcrumb for seamless cross-client/session recovery."""
         try:
             norm_scope = normalize_scope(scope, allow_empty=False)
         except Exception:
             norm_scope = "global"
+        try:
+            clean_node = mesh_security.validate_target_node_id(node_id or "local")
+        except Exception:
+            clean_node = "local"
         clean_action = self._safe_activity_text(action, 32) or "action"
         clean_author = self._safe_activity_text(author, 64) or "agent"
         clean_principal = self._safe_activity_text(principal_id, 80) or "unknown"
@@ -1339,8 +1511,8 @@ class CollabStore:
                     conn.execute(
                         """
                         INSERT INTO activity_trail
-                            (scope, action, author, principal_id, paths_json, summary, ok, checkpoint_id, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            (scope, action, author, principal_id, paths_json, summary, ok, checkpoint_id, node_id, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             norm_scope,
@@ -1351,6 +1523,7 @@ class CollabStore:
                             clean_summary,
                             1 if ok else 0,
                             clean_cp,
+                            clean_node,
                             now,
                         ),
                     )
@@ -1373,6 +1546,7 @@ class CollabStore:
         scope: str = "",
         limit: int = 8,
         max_age_hours: float = 24.0,
+        principal: Any | None = None,
     ) -> list[dict[str, Any]]:
         """Read recent automatic activity breadcrumbs within `max_age_hours`."""
         norm_scope = normalize_scope(scope, allow_empty=True) if (scope and scope.strip()) else ""
@@ -1383,35 +1557,49 @@ class CollabStore:
                 scope=norm_scope,
                 limit=limit,
                 max_age_hours=max_age_hours,
+                principal=principal,
             )
         finally:
             conn.close()
 
-    def get_hot_handoff_beacon(self, *, max_age_hours: float = 24.0) -> dict[str, Any] | None:
+    def get_hot_handoff_beacon(
+        self,
+        *,
+        max_age_hours: float = 24.0,
+        principal: Any | None = None,
+    ) -> dict[str, Any] | None:
         """
         Fast (<0.5ms) factual metadata-only check for active handoffs or recent edits.
-        NEVER includes untrusted post body text so it is safe to inject into `initialize.instructions`.
+        NEVER includes untrusted post body text and strictly filters by `principal.allowed_nodes`
+        (never emitting `<redacted-node>` placeholders).
         """
         now = time.time()
         cutoff = now - max(1.0, float(max_age_hours)) * 3600.0
+        p_vis_sql, p_vis_params = _build_collab_visibility_sql(principal, has_visibility=True)
+        p_vis_clause = f" AND {p_vis_sql}" if p_vis_sql else ""
+        a_vis_sql, a_vis_params = _build_collab_visibility_sql(principal, has_visibility=False)
+        a_vis_clause = f" AND {a_vis_sql}" if a_vis_sql else ""
         conn = self._connect()
         try:
             h_row = conn.execute(
-                """
-                SELECT seq, author, scope, thread_id, created_at
+                f"""
+                SELECT seq, author, scope, thread_id, node_id, created_at
                 FROM collab_posts
-                WHERE expires_at > ? AND created_at >= ? AND kind = 'handoff'
+                WHERE expires_at > ? AND created_at >= ? AND kind = 'handoff'{p_vis_clause}
                 ORDER BY seq DESC
                 LIMIT 1
                 """,
-                (now, cutoff),
+                (now, cutoff, *p_vis_params),
             ).fetchone()
             act_cnt = int(
-                conn.execute("SELECT COUNT(*) FROM activity_trail WHERE created_at >= ?", (cutoff,)).fetchone()[0]
+                conn.execute(
+                    f"SELECT COUNT(*) FROM activity_trail WHERE created_at >= ?{a_vis_clause}",
+                    (cutoff, *a_vis_params),
+                ).fetchone()[0]
             )
             last_act = conn.execute(
-                "SELECT seq, author, scope, action, ok, created_at FROM activity_trail WHERE created_at >= ? ORDER BY seq DESC LIMIT 1",
-                (cutoff,),
+                f"SELECT seq, author, scope, action, ok, node_id, created_at FROM activity_trail WHERE created_at >= ?{a_vis_clause} ORDER BY seq DESC LIMIT 1",
+                (cutoff, *a_vis_params),
             ).fetchone()
             if h_row is None and act_cnt == 0:
                 return None
@@ -1421,11 +1609,13 @@ class CollabStore:
                 "handoff_author": str(h_row["author"]) if h_row is not None else "",
                 "handoff_scope": str(h_row["scope"]) if h_row is not None else "",
                 "handoff_thread": str(h_row["thread_id"]) if h_row is not None else "",
+                "handoff_node_id": str(h_row["node_id"] or "local") if h_row is not None else "",
                 "handoff_age_min": max(0, int((now - float(h_row["created_at"])) // 60)) if h_row is not None else None,
                 "recent_activity_count": act_cnt,
                 "last_actor": str(last_act["author"]) if last_act is not None else "",
                 "last_scope": str(last_act["scope"]) if last_act is not None else "",
                 "last_action": str(last_act["action"]) if last_act is not None else "",
+                "last_node_id": str(last_act["node_id"] or "local") if last_act is not None else "",
                 "last_age_min": max(0, int((now - float(last_act["created_at"])) // 60)) if last_act is not None else None,
             }
             return out

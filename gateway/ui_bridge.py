@@ -29,6 +29,8 @@ from starlette.routing import Route
 from . import config as cfg
 from . import local_ui
 from . import mcp_server
+from . import mesh_security
+from . import node_agent
 from . import office_ops
 from . import vision_bridge
 from .context import GatewayContext
@@ -645,7 +647,7 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
         "is_broad_workspace": cfg.is_broad_root_dir(snap["workspace_root"]),
         "mount_aliases": mount_aliases,
         "hub_summary": hub_summary,
-        "handoff_beacon": ctx.collab.get_hot_handoff_beacon(max_age_hours=24.0),
+        "get_handoff_beacon": lambda p=None: ctx.collab.get_hot_handoff_beacon(max_age_hours=24.0, principal=p),
         "shell_dialect": _get_shell_dialect(ctx),
         "os": sys.platform,
         "allowed_tools": allowed,
@@ -1252,11 +1254,197 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
+    async def handle_local_oauth_grant_acl(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        family_id = (request.path_params.get("family_id") or "").strip()
+        if not family_id:
+            return JSONResponse({"ok": False, "error": "Missing family_id"}, status_code=400, headers=_LOCAL_NO_STORE)
+        body, err_resp = await _read_optional_local_json(request, max_bytes=16 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        allowed_nodes = body.get("allowed_nodes")
+        if isinstance(allowed_nodes, str):
+            allowed_nodes = [p.strip() for p in allowed_nodes.replace(";", ",").split(",") if p.strip()]
+        global_write = body.get("global_write")
+        try:
+            grant = await asyncio.to_thread(
+                ctx.oauth_store.set_grant_acl,
+                family_id,
+                allowed_nodes=allowed_nodes,
+                global_write=(bool(global_write) if global_write is not None else None),
+            )
+            audit_event(
+                ctx,
+                "127.0.0.1",
+                "POST",
+                f"/_local/api/oauth/grants/{family_id}/acl",
+                200,
+                {
+                    "family_id": family_id,
+                    "allowed_nodes": grant.get("allowed_nodes"),
+                    "global_write": grant.get("global_write"),
+                },
+            )
+            ctx.notify_hub.notify_tools_changed()
+            return JSONResponse({"ok": True, "grant": grant}, status_code=200, headers=_LOCAL_NO_STORE)
+        except KeyError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_nodes_list(request: Request) -> Response:
+        if not local_ui.is_strict_local_request(request, ctx.bind_port):
+            return Response(status_code=404)
+        nodes = ctx.node_registry.list_nodes(include_revoked=False) if ctx.node_registry is not None else []
+        grants = await asyncio.to_thread(ctx.oauth_store.list_grants)
+        edge_info: dict[str, Any] = {
+            "enrolled": False,
+            "node_id": "",
+            "hub_url": "",
+            "remote_rpc_paused": bool(ctx.remote_rpc_paused),
+            "min_valid_lease_epoch": 1,
+            "bound_mesh_url": "",
+        }
+        edge_rt = getattr(ctx, "edge_runtime", None)
+        if edge_rt is not None:
+            st_e = edge_rt.reload_state()
+            edge_info = {
+                "enrolled": bool(st_e.get("node_id") and st_e.get("master_secret")),
+                "node_id": st_e.get("node_id", ""),
+                "hub_url": st_e.get("hub_url", ""),
+                "remote_rpc_paused": bool(st_e.get("remote_rpc_paused", False)),
+                "min_valid_lease_epoch": int(st_e.get("min_valid_lease_epoch", 1)),
+                "bound_mesh_url": edge_rt.get_bound_mesh_url(),
+            }
+        elif ctx.edge_state_db is not None and ctx.edge_state_db.is_file():
+            try:
+                es = node_agent.EdgeStateStore(ctx.edge_state_db)
+                st_e = es.load()
+                edge_info = {
+                    "enrolled": bool(st_e.get("node_id") and st_e.get("master_secret")),
+                    "node_id": st_e.get("node_id", ""),
+                    "hub_url": st_e.get("hub_url", ""),
+                    "remote_rpc_paused": bool(st_e.get("remote_rpc_paused", False)),
+                    "min_valid_lease_epoch": int(st_e.get("min_valid_lease_epoch", 1)),
+                    "bound_mesh_url": "",
+                }
+            except Exception:
+                pass
+        return JSONResponse(
+            {
+                "ok": True,
+                "nodes": nodes,
+                "grants": grants,
+                "static_token_allowed_nodes": list(ctx.static_token_allowed_nodes),
+                "static_token_global_write": bool(ctx.static_token_global_write),
+                "static_token_wildcard_warning": bool(ctx.static_token_wildcard_warning),
+                "public_url": ctx.runtime.get_public_url() or f"http://127.0.0.1:{ctx.bind_port}",
+                "edge": edge_info,
+            },
+            status_code=200,
+            headers=_LOCAL_NO_STORE,
+        )
+
+    async def handle_local_nodes_pair(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        if ctx.node_registry is None:
+            return JSONResponse({"ok": False, "error": "Node registry unavailable"}, status_code=503, headers=_LOCAL_NO_STORE)
+        body, err_resp = await _read_optional_local_json(request, max_bytes=16 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        node_id = str(body.get("node_id") or "").strip()
+        alias = str(body.get("alias") or "").strip()
+        ttl_sec = int(body.get("ttl_sec") or 120)
+        try:
+            res = await asyncio.to_thread(ctx.node_registry.create_join_code, node_id, alias=alias, ttl_sec=ttl_sec)
+            audit_event(ctx, "127.0.0.1", "POST", "/_local/api/nodes/pair", 200, {"node_id": res["node_id"]})
+            return JSONResponse({"ok": True, **res}, status_code=200, headers=_LOCAL_NO_STORE)
+        except mesh_security.NodeValidationError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_nodes_revoke(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        if ctx.node_registry is None:
+            return JSONResponse({"ok": False, "error": "Node registry unavailable"}, status_code=503, headers=_LOCAL_NO_STORE)
+        node_id = (request.path_params.get("node_id") or "").strip()
+        try:
+            nid = mesh_security.validate_remote_node_id(node_id)
+        except mesh_security.NodeValidationError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_LOCAL_NO_STORE)
+        ok = await asyncio.to_thread(ctx.node_registry.revoke_node, nid)
+        if ctx.node_broker is not None:
+            ctx.node_broker.evict_node(nid)
+        audit_event(ctx, "127.0.0.1", "POST", f"/_local/api/nodes/{nid}/revoke", 200 if ok else 404, {"node_id": nid, "revoked": ok})
+        if not ok:
+            return JSONResponse({"ok": False, "error": f"Unknown node: {nid}"}, status_code=404, headers=_LOCAL_NO_STORE)
+        return JSONResponse({"ok": True, "node_id": nid, "revoked": True}, status_code=200, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_nodes_probe(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        if ctx.node_broker is None:
+            return JSONResponse({"ok": False, "error": "Node broker unavailable"}, status_code=503, headers=_LOCAL_NO_STORE)
+        node_id = (request.path_params.get("node_id") or "").strip()
+        try:
+            nid = mesh_security.validate_remote_node_id(node_id)
+        except mesh_security.NodeValidationError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_LOCAL_NO_STORE)
+        res = await ctx.node_broker.probe_node_mesh_once(nid)
+        return JSONResponse(res, status_code=200 if res.get("ok") else 502, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_edge_kill_switch(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        body, err_resp = await _read_optional_local_json(request, max_bytes=16 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        act = str(body.get("action") or "").strip().lower()
+        edge_rt = getattr(ctx, "edge_runtime", None)
+        if act in ("pause", "resume"):
+            paused = act == "pause"
+            ctx.remote_rpc_paused = paused
+            if edge_rt is not None:
+                edge_rt.set_remote_rpc_paused(paused)
+            elif ctx.edge_state_db is not None:
+                es = node_agent.EdgeStateStore(ctx.edge_state_db)
+                es.set_remote_rpc_paused(paused)
+            audit_event(ctx, "127.0.0.1", "POST", "/_local/api/edge/kill-switch", 200, {"action": act})
+            return JSONResponse({"ok": True, "remote_rpc_paused": paused}, status_code=200, headers=_LOCAL_NO_STORE)
+        if act == "revoke":
+            ctx.remote_rpc_paused = True
+            if edge_rt is not None:
+                edge_rt.kill_switch_revoke()
+            elif ctx.edge_state_db is not None:
+                es = node_agent.EdgeStateStore(ctx.edge_state_db)
+                es.revoke_local_secret()
+            audit_event(ctx, "127.0.0.1", "POST", "/_local/api/edge/kill-switch", 200, {"action": "revoke"})
+            return JSONResponse({"ok": True, "revoked": True, "remote_rpc_paused": True}, status_code=200, headers=_LOCAL_NO_STORE)
+        return JSONResponse({"ok": False, "error": f"Invalid action: {act!r} (expected pause, resume, or revoke)"}, status_code=400, headers=_LOCAL_NO_STORE)
+
     extra_local_routes = [
         Route("/_local/api/runtime-url", handle_local_runtime_url, methods=["POST"]),
         Route("/_local/api/oauth/pairing-code", handle_local_pairing_code, methods=["POST"]),
         Route("/_local/api/oauth/grants/{family_id}/alias", handle_local_oauth_grant_alias, methods=["POST"]),
+        Route("/_local/api/oauth/grants/{family_id}/acl", handle_local_oauth_grant_acl, methods=["POST"]),
         Route("/_local/api/oauth/grants/{family_id}/revoke", handle_local_oauth_grant_revoke, methods=["POST"]),
+        Route("/_local/api/nodes", handle_local_nodes_list, methods=["GET"]),
+        Route("/_local/api/nodes/pair", handle_local_nodes_pair, methods=["POST"]),
+        Route("/_local/api/nodes/{node_id}/revoke", handle_local_nodes_revoke, methods=["POST"]),
+        Route("/_local/api/nodes/{node_id}/probe", handle_local_nodes_probe, methods=["POST"]),
+        Route("/_local/api/edge/kill-switch", handle_local_edge_kill_switch, methods=["POST"]),
         Route("/_local/api/hub/presets", handle_local_hub_presets, methods=["GET"]),
         Route("/_local/api/hub/preset", handle_local_hub_preset, methods=["POST"]),
         Route("/_local/api/memory/export", handle_local_memory_export, methods=["GET"]),
