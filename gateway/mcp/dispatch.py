@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import secrets
@@ -723,7 +724,7 @@ async def handle_jsonrpc_message(
         session_id = f"lagk_mcp_{secrets.token_hex(16)}"
         rt.remember_issued_session(session_id)
         rt.remember_session_client_name(orig_request, session_id, params)
-        st = rt.runtime_state()
+        st = await asyncio.to_thread(rt.runtime_state)
         result = {
             "protocolVersion": neg_ver,
             "capabilities": {"tools": {"listChanged": True}},

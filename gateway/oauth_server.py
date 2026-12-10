@@ -70,6 +70,8 @@ RESERVED_ALIASES = frozenset(
 )
 _CLIENT_ALIAS_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]{1,32}$")
 _LAST_SEEN_TOUCH_INTERVAL_S = 60.0
+_ACCESS_TOKEN_CACHE_TTL_S = 60.0
+_MAX_ACCESS_TOKEN_CACHE = 256
 _MAX_LAST_SEEN_TRACKED = 512
 
 _SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,253}$")
@@ -208,6 +210,13 @@ class OAuthStore:
         self._grace_cache: dict[str, tuple[float, str, str, str, dict[str, Any]]] = {}
         # Throttled last_seen_at write tracker: family_id -> unix timestamp of last SQLite update
         self._last_seen_touch: dict[str, float] = {}
+        self._pending_last_seen: dict[str, float] = {}
+        self._last_seen_flushing = False
+        self._last_seen_thread: threading.Thread | None = None
+        self._closed = False
+        self._mutation_seq = 0
+        # Bounded positive access-token cache: access_hash -> (cache_until, hard_expires_at, api_token_fp, info)
+        self._access_cache: collections.OrderedDict[str, tuple[float, float, str, dict[str, Any]]] = collections.OrderedDict()
         self._on_revoke_callbacks: list[Callable[[], Any]] = []
         self._init_db()
 
@@ -230,8 +239,11 @@ class OAuthStore:
     def set_api_token(self, api_token: str) -> None:
         with self._lock:
             self.api_token_fp = _sha256_hex(api_token)
+            self._mutation_seq += 1
             self._grace_cache.clear()
+            self._access_cache.clear()
             self._last_seen_touch.clear()
+            self._pending_last_seen.clear()
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -582,6 +594,75 @@ class OAuthStore:
             for k, _ in oldest:
                 self._last_seen_touch.pop(k, None)
 
+    def _put_access_cache_locked(self, access_hash: str, cache_until: float, hard_exp: float, info: dict[str, Any]) -> None:
+        if cache_until <= 0.0 or hard_exp <= 0.0:
+            return
+        self._access_cache[access_hash] = (cache_until, hard_exp, self.api_token_fp, dict(info))
+        self._access_cache.move_to_end(access_hash)
+        while len(self._access_cache) > _MAX_ACCESS_TOKEN_CACHE:
+            self._access_cache.popitem(last=False)
+
+    def _evict_access_cache_family_locked(self, family_id: str) -> None:
+        if not family_id:
+            return
+        for k in [k for k, v in self._access_cache.items() if v[3].get("family_id") == family_id]:
+            self._access_cache.pop(k, None)
+        self._pending_last_seen.pop(family_id, None)
+
+    def _schedule_last_seen_flush_locked(self, family_id: str, now: float) -> None:
+        if not family_id or self._closed:
+            return
+        prev = self._pending_last_seen.get(family_id, 0.0)
+        if now > prev:
+            self._pending_last_seen[family_id] = now
+        if not self._last_seen_flushing:
+            self._last_seen_flushing = True
+            t = threading.Thread(target=self._last_seen_flush_worker, name="gembridge-oauth-touch", daemon=True)
+            self._last_seen_thread = t
+            t.start()
+
+    def flush_pending_last_seen(self) -> int:
+        with self._lock:
+            if self._closed or not self.db_path.exists():
+                self._pending_last_seen.clear()
+                return 0
+            batch = dict(self._pending_last_seen)
+            self._pending_last_seen.clear()
+        if not batch or not self.db_path.exists():
+            return 0
+        try:
+            conn = self._connect()
+            try:
+                for fid, ts in batch.items():
+                    conn.execute("UPDATE oauth_grants SET last_seen_at = MAX(last_seen_at, ?) WHERE family_id = ?", (ts, fid))
+                conn.commit()
+                return len(batch)
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            return 0
+
+    def close(self) -> None:
+        self.flush_pending_last_seen()
+        with self._lock:
+            self._closed = True
+            self._pending_last_seen.clear()
+            t = self._last_seen_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.0)
+
+    def _last_seen_flush_worker(self) -> None:
+        try:
+            while True:
+                self.flush_pending_last_seen()
+                with self._lock:
+                    if not self._pending_last_seen:
+                        self._last_seen_flushing = False
+                        return
+        except Exception:
+            with self._lock:
+                self._last_seen_flushing = False
+
     def _upsert_or_touch_grant_locked(
         self,
         conn: sqlite3.Connection,
@@ -594,6 +675,7 @@ class OAuthStore:
     ) -> None:
         if not family_id:
             return
+        self._record_last_seen_touch_locked(family_id, now)
         existing = conn.execute(
             "SELECT family_id FROM oauth_grants WHERE family_id = ?",
             (family_id,),
@@ -796,6 +878,8 @@ class OAuthStore:
                     return None
                 if float(row["refresh_expires_at"]) < now or row["api_token_fp"] != self.api_token_fp:
                     conn.execute("DELETE FROM oauth_tokens WHERE refresh_hash=?", (rh,))
+                    self._mutation_seq += 1
+                    self._access_cache.pop(str(row["access_hash"] or ""), None)
                     self._grace_cache.pop(rh, None)
                     conn.commit()
                     return None
@@ -865,10 +949,12 @@ class OAuthStore:
                         return result
 
                     # Post-grace refresh token replay detected -> revoke entire token family (OAuth 2.1 §4.3.1)
+                    self._mutation_seq += 1
                     if family_id:
                         conn.execute("DELETE FROM oauth_tokens WHERE family_id=?", (family_id,))
                         conn.execute("DELETE FROM oauth_grants WHERE family_id=?", (family_id,))
                         self._last_seen_touch.pop(family_id, None)
+                        self._evict_access_cache_family_locked(family_id)
                         for k in [k for k, v in self._grace_cache.items() if v[3] == family_id]:
                             self._grace_cache.pop(k, None)
                     else:
@@ -876,7 +962,14 @@ class OAuthStore:
                             "DELETE FROM oauth_tokens WHERE refresh_hash=? OR (client_id=? AND api_token_fp=?)",
                             (rh, row["client_id"], self.api_token_fp),
                         )
-                        for k in [k for k, v in self._grace_cache.items() if v[1] == str(row["client_id"]) and v[2] == self.api_token_fp]:
+                        old_ah = str(row["access_hash"] or "")
+                        cid_s = str(row["client_id"])
+                        for k in [
+                            k for k, v in self._access_cache.items()
+                            if k == old_ah or (v[3].get("client_id") == cid_s and v[2] == self.api_token_fp)
+                        ]:
+                            self._access_cache.pop(k, None)
+                        for k in [k for k, v in self._grace_cache.items() if v[1] == cid_s and v[2] == self.api_token_fp]:
                             self._grace_cache.pop(k, None)
                     self._grace_cache.pop(rh, None)
                     conn.commit()
@@ -917,7 +1010,13 @@ class OAuthStore:
                         "UPDATE oauth_tokens SET rotated_at=?, family_id=? WHERE refresh_hash=?",
                         (now, family_id, rh),
                     )
+                    self._mutation_seq += 1
+                    old_ah = str(row["access_hash"] or "")
                     if eff_grace > 0.0:
+                        if old_ah in self._access_cache:
+                            cu, he, cfp, cinf = self._access_cache[old_ah]
+                            grace_deadline = now + eff_grace
+                            self._access_cache[old_ah] = (min(cu, grace_deadline), min(he, grace_deadline), cfp, cinf)
                         self._grace_cache[rh] = (
                             now + eff_grace,
                             str(row["client_id"]),
@@ -930,6 +1029,7 @@ class OAuthStore:
                             for k in stale:
                                 self._grace_cache.pop(k, None)
                     else:
+                        self._access_cache.pop(old_ah, None)
                         self._grace_cache.pop(rh, None)
                     self._upsert_or_touch_grant_locked(conn, family_id, str(row["client_id"]), now)
                     self._prune_tokens_locked(conn, now)
@@ -945,12 +1045,38 @@ class OAuthStore:
             self._fire_on_revoke()
         return None
 
-    def resolve_access_token(self, token: str) -> dict[str, Any] | None:
-        """Direct SQLite PK lookup on access_hash (zero auth cache so revocation is instant)."""
+    def resolve_access_token_fast(self, token: str) -> tuple[bool, dict[str, Any] | None]:
+        """O(1) non-blocking memory lookup for verified access tokens; invalidated synchronously on rotation/revocation."""
         if not token or not isinstance(token, str) or not token.startswith("lagk_at_"):
-            return None
+            return True, None
         now = time.time()
         h = _sha256_hex(token)
+        with self._lock:
+            cached = self._access_cache.get(h)
+            if cached is None:
+                return False, None
+            cache_until, hard_exp, cached_fp, info = cached
+            if now <= cache_until and now <= hard_exp and hmac.compare_digest(cached_fp, self.api_token_fp):
+                self._access_cache.move_to_end(h)
+                fid = str(info.get("family_id") or "")
+                if fid:
+                    last_touch = self._last_seen_touch.get(fid, 0.0)
+                    if (now - last_touch) > _LAST_SEEN_TOUCH_INTERVAL_S:
+                        self._record_last_seen_touch_locked(fid, now)
+                        self._schedule_last_seen_flush_locked(fid, now)
+                return True, dict(info)
+            self._access_cache.pop(h, None)
+            return False, None
+
+    def resolve_access_token(self, token: str) -> dict[str, Any] | None:
+        """Resolve access token via bounded memory cache with SQLite fallback and instant in-process invalidation."""
+        handled, fast_res = self.resolve_access_token_fast(token)
+        if handled:
+            return fast_res
+        now = time.time()
+        h = _sha256_hex(token)
+        with self._lock:
+            seq_before = self._mutation_seq
         conn = self._connect()
         try:
             row = conn.execute(
@@ -980,6 +1106,8 @@ class OAuthStore:
             if not hmac.compare_digest(str(row["api_token_fp"]), self.api_token_fp):
                 return None
 
+            access_exp = float(row["access_expires_at"])
+            hard_exp = min(access_exp, rotated_at + self.refresh_grace_sec) if rotated_at > 0.0 else access_exp
             client_id = str(row["client_id"] or "")
             family_id = str(row["family_id"] or "").strip()
             client_name = str(row["grant_client_name"] or row["client_name"] or "").strip()
@@ -987,26 +1115,10 @@ class OAuthStore:
                 principal_id = f"oauth:{family_id}"
                 raw_alias = str(row["grant_alias"] or "").strip()
                 alias = raw_alias or _auto_grant_alias(client_name, family_id)
-                should_touch = False
-                with self._lock:
-                    last_touch = self._last_seen_touch.get(family_id, 0.0)
-                    if (now - last_touch) > _LAST_SEEN_TOUCH_INTERVAL_S:
-                        self._record_last_seen_touch_locked(family_id, now)
-                        should_touch = True
-                if should_touch:
-                    try:
-                        conn.execute(
-                            "UPDATE oauth_grants SET last_seen_at = ? WHERE family_id = ?",
-                            (now, family_id),
-                        )
-                        conn.commit()
-                    except sqlite3.OperationalError:
-                        pass
             else:
                 principal_id = f"oauth-client:{client_id}"
                 alias = _auto_grant_alias(client_name, client_id)
-
-            return {
+            res = {
                 "principal_id": principal_id,
                 "family_id": family_id,
                 "client_id": client_id,
@@ -1014,6 +1126,15 @@ class OAuthStore:
                 "client_name": client_name,
                 "auth_kind": "oauth",
             }
+            with self._lock:
+                if family_id:
+                    last_touch = self._last_seen_touch.get(family_id, 0.0)
+                    if (now - last_touch) > _LAST_SEEN_TOUCH_INTERVAL_S:
+                        self._record_last_seen_touch_locked(family_id, now)
+                        self._schedule_last_seen_flush_locked(family_id, now)
+                if self._mutation_seq == seq_before and hmac.compare_digest(str(row["api_token_fp"]), self.api_token_fp):
+                    self._put_access_cache_locked(h, min(hard_exp, now + _ACCESS_TOKEN_CACHE_TTL_S), hard_exp, res)
+            return res
         finally:
             conn.close()
 
@@ -1072,6 +1193,8 @@ class OAuthStore:
             """,
             (now, self.api_token_fp, now, self.api_token_fp),
         ).fetchall()
+        with self._lock:
+            touch_snap = dict(self._last_seen_touch)
         grants: list[dict[str, Any]] = []
         for r in rows:
             fid = str(r["family_id"])
@@ -1085,7 +1208,7 @@ class OAuthStore:
                     "client_name": cname,
                     "redirect_host": str(r["redirect_host"] or ""),
                     "created_at": float(r["created_at"]),
-                    "last_seen_at": float(r["last_seen_at"]),
+                    "last_seen_at": max(float(r["last_seen_at"]), float(touch_snap.get(fid, 0.0))),
                     "active_tokens": int(r["active_tokens"]),
                 }
             )
@@ -1129,6 +1252,9 @@ class OAuthStore:
                 final_alias = clean_alias or _auto_grant_alias(cname, fid)
                 conn.execute("UPDATE oauth_grants SET alias = ? WHERE family_id = ?", (final_alias, fid))
                 conn.commit()
+                self._mutation_seq += 1
+                for k in [k for k, v in self._access_cache.items() if v[3].get("family_id") == fid]:
+                    self._access_cache.pop(k, None)
                 return {
                     "family_id": fid,
                     "client_id": str(row["client_id"]),
@@ -1136,7 +1262,7 @@ class OAuthStore:
                     "client_name": cname,
                     "redirect_host": str(row["redirect_host"] or ""),
                     "created_at": float(row["created_at"]),
-                    "last_seen_at": float(row["last_seen_at"]),
+                    "last_seen_at": max(float(row["last_seen_at"]), float(self._last_seen_touch.get(fid, 0.0))),
                     "active_tokens": int(row["active_tokens"]),
                 }
             except Exception:
@@ -1150,9 +1276,11 @@ class OAuthStore:
         if not fid:
             return 0
         with self._lock:
+            self._mutation_seq += 1
             for k in [k for k, v in self._grace_cache.items() if v[3] == fid]:
                 self._grace_cache.pop(k, None)
             self._last_seen_touch.pop(fid, None)
+            self._evict_access_cache_family_locked(fid)
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -1206,8 +1334,11 @@ class OAuthStore:
 
     def revoke_all_tokens(self) -> int:
         with self._lock:
+            self._mutation_seq += 1
             self._grace_cache.clear()
+            self._access_cache.clear()
             self._last_seen_touch.clear()
+            self._pending_last_seen.clear()
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")

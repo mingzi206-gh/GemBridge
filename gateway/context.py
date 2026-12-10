@@ -464,6 +464,11 @@ class GatewayContext:
     mcp_schema_saved_chars: int = 0
     _mcp_metrics_loaded: bool = field(default=False, repr=False)
     _last_schema_save_mono: float = field(default=0.0, repr=False)
+    _metrics_dirty: bool = field(default=False, repr=False)
+    _metrics_flushing: bool = field(default=False, repr=False)
+    _metrics_closed: bool = field(default=False, repr=False)
+    _metrics_stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _metrics_thread: Any = field(default=None, repr=False)
 
     def _token_stats_path(self) -> Path:
         return self.state_dir / "token_stats.json"
@@ -485,9 +490,10 @@ class GatewayContext:
             pass
 
     def _save_metrics_locked(self) -> None:
+        if self._metrics_closed or not self.state_dir.exists():
+            return
         p = self._token_stats_path()
         try:
-            p.parent.mkdir(parents=True, exist_ok=True)
             payload = json.dumps(
                 {
                     "tool_calls": self.mcp_tool_calls,
@@ -526,7 +532,38 @@ class GatewayContext:
                 ):
                     self.mcp_schema_saved_chars += sc
                     self._last_schema_save_mono = now_m
-            self._save_metrics_locked()
+            self._metrics_dirty = True
+            if not self._metrics_flushing and not self._metrics_closed:
+                self._metrics_flushing = True
+                t = threading.Thread(target=self._metrics_flush_worker, name="gembridge-metrics-flush", daemon=True)
+                self._metrics_thread = t
+                t.start()
+
+    def _metrics_flush_worker(self) -> None:
+        try:
+            if not self._metrics_stop_event.wait(0.15):
+                with self.mcp_metrics_lock:
+                    if self._metrics_dirty and not self._metrics_closed:
+                        self._save_metrics_locked()
+                        self._metrics_dirty = False
+        finally:
+            with self.mcp_metrics_lock:
+                self._metrics_flushing = False
+
+    def flush_mcp_metrics(self, *, stop: bool = False) -> None:
+        if stop:
+            self._metrics_stop_event.set()
+            with self.mcp_metrics_lock:
+                t = self._metrics_thread
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                t.join(timeout=1.0)
+        with self.mcp_metrics_lock:
+            if self._metrics_dirty and not self._metrics_closed and self.state_dir.exists():
+                self._save_metrics_locked()
+                self._metrics_dirty = False
+            if stop:
+                self._metrics_closed = True
+                self._metrics_flushing = False
 
     def get_mcp_metrics_snapshot(self) -> dict[str, int]:
         with self.mcp_metrics_lock:
@@ -652,6 +689,9 @@ class GatewayContext:
 
     def flush_and_close_log_handles(self) -> None:
         """Close underlying log file streams (releasing OS locks on Windows; handlers re-open on next write)."""
+        self.flush_mcp_metrics(stop=False)
+        if getattr(self, "oauth_store", None) is not None and hasattr(self.oauth_store, "flush_pending_last_seen"):
+            self.oauth_store.flush_pending_last_seen()
         for logger in (self.log, self.audit_logger):
             for handler in list(logger.handlers):
                 try:
@@ -662,6 +702,9 @@ class GatewayContext:
 
     def close_loggers(self) -> None:
         """Close and detach per-context logging handlers and release logger registry entries."""
+        self.flush_mcp_metrics(stop=True)
+        if getattr(self, "oauth_store", None) is not None and hasattr(self.oauth_store, "close"):
+            self.oauth_store.close()
         for logger in (self.log, self.audit_logger):
             for handler in list(logger.handlers):
                 try:

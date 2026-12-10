@@ -589,6 +589,11 @@ async def _authenticate_bearer_async(ctx: GatewayContext, request: Request, tok:
     cur_tok = ctx.runtime.get_api_token()
     if cur_tok and hmac.compare_digest(tok, cur_tok):
         return _build_static_bearer_identity(request, ip)
+    fast_fn = getattr(ctx.oauth_store, "resolve_access_token_fast", None)
+    if callable(fast_fn):
+        handled, fast_info = fast_fn(tok)
+        if handled:
+            return _identity_from_oauth_info(fast_info) if fast_info else None
     resolve_fn = getattr(ctx.oauth_store, "resolve_access_token", None)
     if callable(resolve_fn):
         info = await asyncio.to_thread(resolve_fn, tok)

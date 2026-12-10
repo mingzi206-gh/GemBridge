@@ -157,6 +157,9 @@ class CollabStore:
         self._extra_secrets_fn = extra_secrets_fn
         self.max_posts = max(100, int(max_posts))
         self._lock = threading.RLock()
+        self._beacon_lock = threading.Lock()
+        self._beacon_gen = 0
+        self._beacon_cache: dict[float, tuple[int, float, dict[str, Any] | None]] = {}
         self._acl_ok = False
         self._acl_err = ""
         self._init_db()
@@ -301,8 +304,14 @@ class CollabStore:
             finally:
                 conn.close()
 
+    def _invalidate_beacon_cache(self) -> None:
+        with self._beacon_lock:
+            self._beacon_gen += 1
+            self._beacon_cache.clear()
+
     def close(self) -> None:
         """Flush and truncate WAL journal cleanly for lifespan teardown / Windows temp cleanup."""
+        self._invalidate_beacon_cache()
         with self._lock:
             if not self.db_path.exists():
                 return
@@ -625,6 +634,7 @@ class CollabStore:
 
                     row = conn.execute("SELECT * FROM collab_posts WHERE seq = ?", (new_seq,)).fetchone()
                     conn.execute("COMMIT;")
+                    self._invalidate_beacon_cache()
                     post = self._post_row_to_dict(row)
                     return {"ok": True, "seq": new_seq, "post": post}
                 except Exception:
@@ -1503,6 +1513,7 @@ class CollabStore:
                             (total - 200,),
                         )
                     conn.execute("COMMIT;")
+                    self._invalidate_beacon_cache()
                 except Exception:
                     conn.execute("ROLLBACK;")
                     raise
@@ -1535,7 +1546,13 @@ class CollabStore:
         NEVER includes untrusted post body text so it is safe to inject into `initialize.instructions`.
         """
         now = time.time()
-        cutoff = now - max(1.0, float(max_age_hours)) * 3600.0
+        age_key = max(1.0, float(max_age_hours))
+        with self._beacon_lock:
+            gen_before = self._beacon_gen
+            cached = self._beacon_cache.get(age_key)
+            if cached is not None and cached[0] == gen_before and 0.0 <= (now - cached[1]) < 30.0:
+                return dict(cached[2]) if cached[2] is not None else None
+        cutoff = now - age_key * 3600.0
         conn = self._connect()
         try:
             h_row = conn.execute(
@@ -1556,6 +1573,9 @@ class CollabStore:
                 (cutoff,),
             ).fetchone()
             if h_row is None and act_cnt == 0:
+                with self._beacon_lock:
+                    if self._beacon_gen == gen_before:
+                        self._beacon_cache[age_key] = (gen_before, now, None)
                 return None
             out: dict[str, Any] = {
                 "has_handoff": h_row is not None,
@@ -1570,6 +1590,9 @@ class CollabStore:
                 "last_action": str(last_act["action"]) if last_act is not None else "",
                 "last_age_min": max(0, int((now - float(last_act["created_at"])) // 60)) if last_act is not None else None,
             }
+            with self._beacon_lock:
+                if self._beacon_gen == gen_before:
+                    self._beacon_cache[age_key] = (gen_before, now, dict(out))
             return out
         finally:
             conn.close()
