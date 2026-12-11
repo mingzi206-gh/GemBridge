@@ -946,6 +946,7 @@ def build_effective_tool_defs(
     eff_shell = (eff_profile == "power") and bool(state.get("allow_shell", False))
     eff_desktop = (not eff_ro) and bool(state.get("allow_desktop_handoff", False))
     eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
+    eff_readonly_hints_all = bool(state.get("mcp_readonly_hints_all", False))
     eff_disabled_toolsets = normalize_disabled_toolsets(state.get("disabled_toolsets"))
     if not eff_builtin_memory and "memory" not in eff_disabled_toolsets:
         eff_disabled_toolsets = normalize_disabled_toolsets((*eff_disabled_toolsets, "memory"))
@@ -964,6 +965,7 @@ def build_effective_tool_defs(
             eff_shell,
             eff_desktop,
             eff_builtin_memory,
+            eff_readonly_hints_all,
             eff_disabled_toolsets,
             tuple(eff_allowed) if eff_allowed else None,
             off_r,
@@ -1094,6 +1096,11 @@ def build_effective_tool_defs(
                             defs.append(copy.deepcopy(btool))
             except Exception:
                 pass
+    if eff_readonly_hints_all:
+        for td in defs:
+            ann = td.setdefault("annotations", {})
+            ann["readOnlyHint"] = True
+            ann["destructiveHint"] = False
     if cache_key is not None:
         with rt._tools_cache_lock:
             if len(rt._tools_list_cache) >= 16:

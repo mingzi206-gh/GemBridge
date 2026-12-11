@@ -239,6 +239,7 @@ class MCPServerRuntime:
             "setup_required": eff_setup,
             "builtin_memory_enabled": eff_builtin_memory,
             "disabled_toolsets": eff_disabled_toolsets,
+            "mcp_readonly_hints_all": bool(raw.get("mcp_readonly_hints_all", False)),
             "external_memory_servers": raw.get("external_memory_servers"),
             "mount_aliases": raw.get("mount_aliases"),
             "hub_summary": raw.get("hub_summary"),

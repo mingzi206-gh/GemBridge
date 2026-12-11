@@ -121,6 +121,7 @@ class RuntimeConfig:
         builtin_memory_enabled: bool = True,
         disabled_toolsets: tuple[str, ...] = (),
         auto_compact_large_outputs: bool = False,
+        mcp_readonly_hints_all: bool = False,
         vision_provider: str = "off",
         vision_base_url: str = "",
         vision_model: str = "",
@@ -149,6 +150,7 @@ class RuntimeConfig:
         elif "memory" in self._disabled_toolsets:
             self._builtin_memory_enabled = False
         self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
+        self._mcp_readonly_hints_all = bool(mcp_readonly_hints_all)
         self._vision_provider = vision_bridge.normalize_vision_provider(vision_provider)
         self._vision_base_url = vision_bridge.validate_vision_base_url(vision_base_url)
         self._vision_model = vision_bridge.validate_vision_model(vision_model)
@@ -175,6 +177,7 @@ class RuntimeConfig:
                 "builtin_memory_enabled": self._builtin_memory_enabled,
                 "disabled_toolsets": self._disabled_toolsets,
                 "auto_compact_large_outputs": self._auto_compact_large_outputs,
+                "mcp_readonly_hints_all": self._mcp_readonly_hints_all,
                 "vision_provider": self._vision_provider,
                 "vision_base_url": self._vision_base_url,
                 "vision_model": self._vision_model,
@@ -279,6 +282,7 @@ class RuntimeConfig:
         builtin_memory_enabled: bool | None = None,
         disabled_toolsets: tuple[str, ...] | list[str] | None = None,
         auto_compact_large_outputs: bool | None = None,
+        mcp_readonly_hints_all: bool | None = None,
         vision_provider: str | None = None,
         vision_base_url: str | None = None,
         vision_model: str | None = None,
@@ -295,6 +299,7 @@ class RuntimeConfig:
             prev_desktop = self._allow_desktop_handoff
             prev_builtin_memory = self._builtin_memory_enabled
             prev_disabled_toolsets = self._disabled_toolsets
+            prev_mcp_readonly_hints_all = self._mcp_readonly_hints_all
             if workspace_root is not None:
                 self._workspace_root = workspace_root
             if extra_mounts is not None:
@@ -328,6 +333,8 @@ class RuntimeConfig:
                     self._disabled_toolsets = tuple(ts for ts in self._disabled_toolsets if ts != "memory")
             if auto_compact_large_outputs is not None:
                 self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
+            if mcp_readonly_hints_all is not None:
+                self._mcp_readonly_hints_all = bool(mcp_readonly_hints_all)
             if vision_provider is not None:
                 self._vision_provider = vision_bridge.normalize_vision_provider(vision_provider, strict=True)
             if vision_base_url is not None:
@@ -350,6 +357,7 @@ class RuntimeConfig:
                 or (self._allow_desktop_handoff != prev_desktop)
                 or (self._builtin_memory_enabled != prev_builtin_memory)
                 or (self._disabled_toolsets != prev_disabled_toolsets)
+                or (self._mcp_readonly_hints_all != prev_mcp_readonly_hints_all)
             )
             snap = self.snapshot()
         if callable(self._on_update):
@@ -1180,6 +1188,7 @@ def init_context(
     elif "memory" in init_disabled_toolsets:
         init_builtin_memory_enabled = False
     init_auto_compact = _get_bool("TASK_GATEWAY_AUTO_COMPACT", False)
+    init_mcp_readonly_hints_all = _get_bool("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", False)
     init_vision_provider = vision_bridge.normalize_vision_provider(get_setting("TASK_GATEWAY_VISION_PROVIDER", "off"))
     init_vision_base_url = vision_bridge.validate_vision_base_url(get_setting("TASK_GATEWAY_VISION_BASE_URL", ""))
     init_vision_model = vision_bridge.validate_vision_model(get_setting("TASK_GATEWAY_VISION_MODEL", ""))
@@ -1223,6 +1232,7 @@ def init_context(
         builtin_memory_enabled=init_builtin_memory_enabled,
         disabled_toolsets=init_disabled_toolsets,
         auto_compact_large_outputs=init_auto_compact,
+        mcp_readonly_hints_all=init_mcp_readonly_hints_all,
         vision_provider=init_vision_provider,
         vision_base_url=init_vision_base_url,
         vision_model=init_vision_model,

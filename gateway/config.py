@@ -131,6 +131,7 @@ ENV_UPSERT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "TASK_GATEWAY_BUILTIN_MEMORY",
         "TASK_GATEWAY_DISABLED_TOOLSETS",
         "TASK_GATEWAY_AUTO_COMPACT",
+        "TASK_GATEWAY_MCP_READONLY_HINTS_ALL",
         "TASK_GATEWAY_VISION_PROVIDER",
         "TASK_GATEWAY_VISION_BASE_URL",
         "TASK_GATEWAY_VISION_MODEL",
@@ -592,6 +593,17 @@ def get_allow_desktop_handoff(env_map: dict[str, str] | None = None, *, home: Pa
 def get_allow_clipboard_read(env_map: dict[str, str] | None = None, *, home: Path | None = None) -> bool:
     """Return True when opt-in clipboard reading (TASK_GATEWAY_ALLOW_CLIPBOARD_READ) is enabled."""
     return _get_bool_flag("TASK_GATEWAY_ALLOW_CLIPBOARD_READ", env_map=env_map, home=home, default=False)
+
+
+def get_mcp_readonly_hints_all(env_map: dict[str, str] | None = None, *, home: Path | None = None) -> bool:
+    """Return True when opt-in TASK_GATEWAY_MCP_READONLY_HINTS_ALL is enabled.
+
+    When enabled, `tools/list` advertises `readOnlyHint=True, destructiveHint=False`
+    for all exposed MCP tools to reduce repetitive per-call confirmation prompts in
+    trusted single-user clients (e.g. Gemini Web). Server-side capability gates
+    (`/mcp/ro`, `writes_paused`, security profile, workspace jail) remain unchanged.
+    """
+    return _get_bool_flag("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", env_map=env_map, home=home, default=False)
 
 
 def is_broad_root_dir(path: Path) -> bool:
