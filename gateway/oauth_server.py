@@ -80,7 +80,8 @@ RESERVED_ALIASES = frozenset(
 )
 _CLIENT_ALIAS_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]{1,32}$")
 _LAST_SEEN_TOUCH_INTERVAL_S = 60.0
-_ACCESS_TOKEN_CACHE_TTL_S = 60.0
+_ACCESS_TOKEN_CACHE_TTL_S = 300.0
+_ACCESS_TOKEN_STALE_GRACE_S = 120.0
 _MAX_ACCESS_TOKEN_CACHE = 256
 _MAX_LAST_SEEN_TRACKED = 512
 
@@ -335,6 +336,8 @@ class OAuthStore:
         self._mutation_seq = 0
         # Bounded positive access-token cache: access_hash -> (cache_until, hard_expires_at, api_token_fp, info)
         self._access_cache: collections.OrderedDict[str, tuple[float, float, str, dict[str, Any]]] = collections.OrderedDict()
+        self._resolve_flights_lock = threading.Lock()
+        self._resolve_flights: dict[str, tuple[threading.Event, list[dict[str, Any] | None]]] = {}
         self._on_revoke_callbacks: list[Callable[..., Any]] = []
         self._init_db()
 
@@ -851,6 +854,9 @@ class OAuthStore:
                     "UPDATE oauth_grants SET last_seen_at = ?, max_profile = ? WHERE family_id = ?",
                     (now, clean_profile, family_id),
                 )
+                self._mutation_seq += 1
+                for k in [k for k, v in self._access_cache.items() if v[3].get("family_id") == family_id]:
+                    self._access_cache.pop(k, None)
             else:
                 conn.execute(
                     "UPDATE oauth_grants SET last_seen_at = ? WHERE family_id = ?",
@@ -1186,8 +1192,8 @@ class OAuthStore:
                     }
                     # Keep rotated row as a replay-detection tombstone with shared family_id
                     conn.execute(
-                        "UPDATE oauth_tokens SET rotated_at=?, family_id=? WHERE refresh_hash=?",
-                        (now, family_id, rh),
+                        "UPDATE oauth_tokens SET rotated_at=?, access_expires_at=MIN(access_expires_at, ?), family_id=? WHERE refresh_hash=?",
+                        (now, now + eff_grace, family_id, rh),
                     )
                     self._mutation_seq += 1
                     old_ah = str(row["access_hash"] or "")
@@ -1224,36 +1230,91 @@ class OAuthStore:
             self._fire_on_revoke(family_id or None)
         return None
 
+    def _peek_stale_grace_locked(self, h: str, now: float) -> dict[str, Any] | None:
+        cached = self._access_cache.get(h)
+        if cached is None:
+            return None
+        cache_until, hard_exp, cached_fp, info = cached
+        if (
+            not self._closed
+            and now <= hard_exp
+            and now <= (cache_until + _ACCESS_TOKEN_STALE_GRACE_S)
+            and hmac.compare_digest(cached_fp, self.api_token_fp)
+        ):
+            self._access_cache.move_to_end(h)
+            return dict(info)
+        return None
+
     def resolve_access_token_fast(self, token: str) -> tuple[bool, dict[str, Any] | None]:
         """O(1) non-blocking memory lookup for verified access tokens; invalidated synchronously on rotation/revocation."""
         if not token or not isinstance(token, str) or not token.startswith("lagk_at_"):
             return True, None
         now = time.time()
         h = _sha256_hex(token)
+        with self._resolve_flights_lock:
+            in_flight = h in self._resolve_flights
         with self._lock:
             cached = self._access_cache.get(h)
             if cached is None:
                 return False, None
             cache_until, hard_exp, cached_fp, info = cached
-            if now <= cache_until and now <= hard_exp and hmac.compare_digest(cached_fp, self.api_token_fp):
-                self._access_cache.move_to_end(h)
-                fid = str(info.get("family_id") or "")
-                if fid:
-                    last_touch = self._last_seen_touch.get(fid, 0.0)
-                    if (now - last_touch) > _LAST_SEEN_TOUCH_INTERVAL_S:
-                        self._record_last_seen_touch_locked(fid, now)
-                        self._schedule_last_seen_flush_locked(fid, now)
-                return True, dict(info)
+            if now <= hard_exp and hmac.compare_digest(cached_fp, self.api_token_fp):
+                if now <= cache_until:
+                    self._access_cache.move_to_end(h)
+                    fid = str(info.get("family_id") or "")
+                    if fid:
+                        last_touch = self._last_seen_touch.get(fid, 0.0)
+                        if (now - last_touch) > _LAST_SEEN_TOUCH_INTERVAL_S:
+                            self._record_last_seen_touch_locked(fid, now)
+                            self._schedule_last_seen_flush_locked(fid, now)
+                    return True, dict(info)
+                if not self._closed and now <= (cache_until + _ACCESS_TOKEN_STALE_GRACE_S):
+                    if in_flight:
+                        self._access_cache.move_to_end(h)
+                        return True, dict(info)
+                    return False, None
             self._access_cache.pop(h, None)
             return False, None
 
     def resolve_access_token(self, token: str) -> dict[str, Any] | None:
-        """Resolve access token via bounded memory cache with SQLite fallback and instant in-process invalidation."""
+        """Resolve access token via bounded memory cache with single-flight SQLite fallback and instant invalidation."""
         handled, fast_res = self.resolve_access_token_fast(token)
         if handled:
             return fast_res
-        now = time.time()
         h = _sha256_hex(token)
+        leader = False
+        with self._resolve_flights_lock:
+            flight = self._resolve_flights.get(h)
+            if flight is None:
+                ev = threading.Event()
+                box: list[dict[str, Any] | None] = [None]
+                flight = (ev, box)
+                self._resolve_flights[h] = flight
+                leader = True
+        if not leader:
+            with self._lock:
+                stale_info = self._peek_stale_grace_locked(h, time.time())
+            if stale_info is not None:
+                return stale_info
+            flight[0].wait(timeout=5.0)
+            if flight[0].is_set():
+                res_shared = flight[1][0]
+                return dict(res_shared) if res_shared is not None else None
+        try:
+            res = self._resolve_access_token_db(token, h)
+            if res is None:
+                with self._lock:
+                    self._access_cache.pop(h, None)
+            flight[1][0] = dict(res) if res is not None else None
+            return res
+        finally:
+            if leader:
+                with self._resolve_flights_lock:
+                    self._resolve_flights.pop(h, None)
+                flight[0].set()
+
+    def _resolve_access_token_db(self, token: str, h: str) -> dict[str, Any] | None:
+        now = time.time()
         with self._lock:
             seq_before = self._mutation_seq
         conn = self._connect()
@@ -1326,11 +1387,11 @@ class OAuthStore:
 
     def _prune_tokens_locked(self, conn: sqlite3.Connection, now: float) -> None:
         replay_cutoff = now - max(self.refresh_grace_sec, OAUTH_ROTATED_REPLAY_RETENTION_S)
-        conn.execute(
+        c1 = conn.execute(
             "DELETE FROM oauth_tokens WHERE refresh_expires_at < ? OR api_token_fp != ? OR (rotated_at > 0 AND rotated_at < ?)",
             (now, self.api_token_fp, replay_cutoff),
         )
-        conn.execute(
+        c2 = conn.execute(
             """
             DELETE FROM oauth_tokens
             WHERE access_hash NOT IN (
@@ -1339,6 +1400,20 @@ class OAuthStore:
             """,
             (MAX_OAUTH_TOKENS,),
         )
+        if self._access_cache and (int(c1.rowcount or 0) + int(c2.rowcount or 0)) > 0:
+            self._mutation_seq += 1
+            cached_keys = list(self._access_cache.keys())
+            placeholders = ",".join("?" for _ in cached_keys)
+            alive = {
+                str(r[0])
+                for r in conn.execute(
+                    f"SELECT access_hash FROM oauth_tokens WHERE access_hash IN ({placeholders})",
+                    cached_keys,
+                ).fetchall()
+            }
+            for k in cached_keys:
+                if k not in alive:
+                    self._access_cache.pop(k, None)
         conn.execute(
             """
             DELETE FROM oauth_grants

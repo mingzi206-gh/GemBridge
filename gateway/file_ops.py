@@ -1353,34 +1353,60 @@ def _detect_shell_dialect_for_bin(bin_path: str) -> str:
     return f"Linux POSIX {base_name}"
 
 
-_SHELL_DIALECT_TTL_SEC = 60.0
+_SHELL_DIALECT_TTL_SEC = 3600.0
 _SHELL_DIALECT_CACHE_LOCK = threading.Lock()
+_SHELL_DIALECT_FLIGHT_LOCK = threading.Lock()
 _SHELL_DIALECT_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
 
 
-def _get_shell_dialect(ctx: GatewayContext) -> str:
-    ws = ctx.get_workspace_root()
-    cache_key = (str(ws), os.environ.get("PATH", ""))
-    now = time.monotonic()
-    with _SHELL_DIALECT_CACHE_LOCK:
-        hit = _SHELL_DIALECT_CACHE.get(cache_key)
-        if hit is not None and (now - hit[0]) < _SHELL_DIALECT_TTL_SEC:
-            return hit[1]
+def _probe_shell_dialect(ws: Path) -> str:
     if os.name == "nt":
         ps_bin = (
             cfg.find_executable_safe(("pwsh.exe",), exclude_dirs=(ws,))
             or cfg.find_executable_safe(("powershell.exe",), exclude_dirs=(ws,))
             or ""
         )
-        dialect = _detect_shell_dialect_for_bin(ps_bin)
-    else:
-        sh_bin = cfg.find_executable_safe(("bash", "sh"), exclude_dirs=(ws,)) or "sh"
-        dialect = _detect_shell_dialect_for_bin(sh_bin)
+        return _detect_shell_dialect_for_bin(ps_bin)
+    sh_bin = cfg.find_executable_safe(("bash", "sh"), exclude_dirs=(ws,)) or "sh"
+    return _detect_shell_dialect_for_bin(sh_bin)
+
+
+def _get_shell_dialect(ctx: GatewayContext) -> str:
+    ws = ctx.get_workspace_root()
+    cache_key = (str(ws), os.environ.get("PATH", ""))
+    now = time.monotonic()
+    stale_val: str | None = None
     with _SHELL_DIALECT_CACHE_LOCK:
-        if len(_SHELL_DIALECT_CACHE) >= 32:
-            _SHELL_DIALECT_CACHE.clear()
-        _SHELL_DIALECT_CACHE[cache_key] = (time.monotonic(), dialect)
-    return dialect
+        hit = _SHELL_DIALECT_CACHE.get(cache_key)
+        if hit is not None:
+            if (now - hit[0]) < _SHELL_DIALECT_TTL_SEC:
+                return hit[1]
+            stale_val = hit[1]
+    if stale_val is not None:
+        if not _SHELL_DIALECT_FLIGHT_LOCK.acquire(blocking=False):
+            return stale_val
+        try:
+            dialect = _probe_shell_dialect(ws)
+            with _SHELL_DIALECT_CACHE_LOCK:
+                if len(_SHELL_DIALECT_CACHE) >= 32 and cache_key not in _SHELL_DIALECT_CACHE:
+                    _SHELL_DIALECT_CACHE.clear()
+                _SHELL_DIALECT_CACHE[cache_key] = (time.monotonic(), dialect)
+            return dialect
+        except Exception:
+            return stale_val
+        finally:
+            _SHELL_DIALECT_FLIGHT_LOCK.release()
+    with _SHELL_DIALECT_FLIGHT_LOCK:
+        with _SHELL_DIALECT_CACHE_LOCK:
+            hit = _SHELL_DIALECT_CACHE.get(cache_key)
+            if hit is not None:
+                return hit[1]
+        dialect = _probe_shell_dialect(ws)
+        with _SHELL_DIALECT_CACHE_LOCK:
+            if len(_SHELL_DIALECT_CACHE) >= 32 and cache_key not in _SHELL_DIALECT_CACHE:
+                _SHELL_DIALECT_CACHE.clear()
+            _SHELL_DIALECT_CACHE[cache_key] = (time.monotonic(), dialect)
+        return dialect
 
 
 _KNOWN_DEV_PORTS: dict[int, str] = {

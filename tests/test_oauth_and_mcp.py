@@ -61,11 +61,14 @@ async def _asgi_post_json(
     }
     sent = False
 
-    async def receive():
+    resp_done = asyncio.Event()
+
+    async def receive() -> dict:
         nonlocal sent
         if not sent:
             sent = True
             return {"type": "http.request", "body": body, "more_body": False}
+        await resp_done.wait()
         return {"type": "http.disconnect"}
 
     status = 500
@@ -79,6 +82,8 @@ async def _asgi_post_json(
             for hk, hv in msg.get("headers", []):
                 resp_headers[hk.decode("latin-1").lower()] = hv.decode("latin-1")
         elif msg["type"] == "http.response.body":
+            if not msg.get("more_body", False):
+                resp_done.set()
             chunks.append(msg.get("body", b""))
 
     await app(scope, receive, send)

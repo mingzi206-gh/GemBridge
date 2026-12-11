@@ -166,8 +166,11 @@ class CollabStore:
         self.max_posts = max(100, int(max_posts))
         self._lock = threading.RLock()
         self._beacon_lock = threading.Lock()
+        self._beacon_query_lock = threading.Lock()
         self._beacon_gen = 0
         self._beacon_cache: dict[float, tuple[int, float, dict[str, Any] | None]] = {}
+        self._beacon_last: dict[float, dict[str, Any] | None] = {}
+        self._beacon_closed = False
         self._act_lock = threading.Lock()
         self._act_pending: collections.deque[tuple[str, str, str, str, str, str, int, str, float]] = collections.deque(maxlen=256)
         self._act_wake = threading.Event()
@@ -179,11 +182,13 @@ class CollabStore:
         self._acl_err = ""
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+    def _connect(self, *, timeout_sec: float = 5.0) -> sqlite3.Connection:
+        eff_timeout = max(0.02, float(timeout_sec))
+        busy_ms = max(20, int(eff_timeout * 1000))
+        conn = sqlite3.connect(str(self.db_path), timeout=eff_timeout, isolation_level=None)
         try:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute(f"PRAGMA busy_timeout={busy_ms};")
             conn.execute("PRAGMA synchronous=NORMAL;")
         except Exception:
             conn.close()
@@ -316,6 +321,7 @@ class CollabStore:
                 except Exception:
                     conn.execute("ROLLBACK;")
                     raise
+                self._read_beacon_from_conn(conn, 24.0, gen_before=self._beacon_gen)
             finally:
                 conn.close()
 
@@ -327,7 +333,13 @@ class CollabStore:
     def close(self) -> None:
         """Flush pending async activity and truncate WAL journal cleanly for Windows teardown."""
         self.flush_pending_activity(timeout=2.0, stop=True)
-        self._invalidate_beacon_cache()
+        with self._beacon_lock:
+            self._beacon_closed = True
+            self._beacon_gen += 1
+            self._beacon_cache.clear()
+            self._beacon_last.clear()
+        with self._beacon_query_lock:
+            pass
         with self._lock:
             if not self.db_path.exists():
                 return
@@ -1729,67 +1741,136 @@ class CollabStore:
         finally:
             conn.close()
 
-    def get_hot_handoff_beacon(self, *, max_age_hours: float = 24.0) -> dict[str, Any] | None:
+    def _read_beacon_from_conn(
+        self,
+        conn: sqlite3.Connection,
+        age_key: float,
+        *,
+        gen_before: int,
+    ) -> dict[str, Any] | None:
+        now = time.time()
+        cutoff = now - age_key * 3600.0
+        h_row = conn.execute(
+            """
+            SELECT seq, author, scope, thread_id, created_at
+            FROM collab_posts
+            WHERE expires_at > ? AND created_at >= ? AND kind = 'handoff'
+            ORDER BY seq DESC
+            LIMIT 1
+            """,
+            (now, cutoff),
+        ).fetchone()
+        act_cnt = int(
+            conn.execute("SELECT COUNT(*) FROM activity_trail WHERE created_at >= ?", (cutoff,)).fetchone()[0]
+        )
+        last_act = conn.execute(
+            "SELECT seq, author, scope, action, ok, created_at FROM activity_trail WHERE created_at >= ? ORDER BY seq DESC LIMIT 1",
+            (cutoff,),
+        ).fetchone()
+        if h_row is None and act_cnt == 0:
+            with self._beacon_lock:
+                if not self._beacon_closed:
+                    if len(self._beacon_last) >= 32 and age_key not in self._beacon_last:
+                        self._beacon_last.clear()
+                    self._beacon_last[age_key] = None
+                    if self._beacon_gen == gen_before:
+                        if len(self._beacon_cache) >= 32 and age_key not in self._beacon_cache:
+                            self._beacon_cache.clear()
+                        self._beacon_cache[age_key] = (gen_before, now, None)
+            return None
+        out: dict[str, Any] = {
+            "has_handoff": h_row is not None,
+            "handoff_seq": int(h_row["seq"]) if h_row is not None else None,
+            "handoff_author": str(h_row["author"]) if h_row is not None else "",
+            "handoff_scope": str(h_row["scope"]) if h_row is not None else "",
+            "handoff_thread": str(h_row["thread_id"]) if h_row is not None else "",
+            "handoff_age_min": max(0, int((now - float(h_row["created_at"])) // 60)) if h_row is not None else None,
+            "recent_activity_count": act_cnt,
+            "last_actor": str(last_act["author"]) if last_act is not None else "",
+            "last_scope": str(last_act["scope"]) if last_act is not None else "",
+            "last_action": str(last_act["action"]) if last_act is not None else "",
+            "last_age_min": max(0, int((now - float(last_act["created_at"])) // 60)) if last_act is not None else None,
+        }
+        with self._beacon_lock:
+            if not self._beacon_closed:
+                if len(self._beacon_last) >= 32 and age_key not in self._beacon_last:
+                    self._beacon_last.clear()
+                self._beacon_last[age_key] = dict(out)
+                if self._beacon_gen == gen_before:
+                    if len(self._beacon_cache) >= 32 and age_key not in self._beacon_cache:
+                        self._beacon_cache.clear()
+                    self._beacon_cache[age_key] = (gen_before, now, dict(out))
+        return out
+
+    def _query_hot_handoff_beacon_locked(
+        self,
+        age_key: float,
+        *,
+        timeout_sec: float = 5.0,
+    ) -> dict[str, Any] | None:
+        now = time.time()
+        with self._beacon_lock:
+            if self._beacon_closed:
+                return None
+            gen_before = self._beacon_gen
+            cached = self._beacon_cache.get(age_key)
+            if cached is not None and cached[0] == gen_before and 0.0 <= (now - cached[1]) < 60.0:
+                return dict(cached[2]) if cached[2] is not None else None
+        if self._beacon_closed or not self.db_path.exists():
+            return None
+        conn = self._connect(timeout_sec=timeout_sec)
+        try:
+            return self._read_beacon_from_conn(conn, age_key, gen_before=gen_before)
+        finally:
+            conn.close()
+
+    def get_hot_handoff_beacon(
+        self,
+        *,
+        max_age_hours: float = 24.0,
+        allow_stale: bool = False,
+    ) -> dict[str, Any] | None:
         """
         Fast (<0.5ms) factual metadata-only check for active handoffs or recent edits.
         NEVER includes untrusted post body text so it is safe to inject into `initialize.instructions`.
+        When `allow_stale=True`, a try-lock leader refreshes synchronously while concurrent followers
+        (or SQLite lock-contended callers) return the last snapshot in O(1) with zero orphan threads.
         """
-        self.flush_pending_activity()
+        with self._beacon_lock:
+            if self._beacon_closed:
+                return None
+        if not allow_stale:
+            self.flush_pending_activity()
         now = time.time()
         age_key = max(1.0, float(max_age_hours))
+        has_last = False
+        stale_val: dict[str, Any] | None = None
         with self._beacon_lock:
+            if self._beacon_closed:
+                return None
             gen_before = self._beacon_gen
             cached = self._beacon_cache.get(age_key)
-            if cached is not None and cached[0] == gen_before and 0.0 <= (now - cached[1]) < 30.0:
+            if cached is not None and cached[0] == gen_before and 0.0 <= (now - cached[1]) < 60.0:
                 return dict(cached[2]) if cached[2] is not None else None
-        cutoff = now - age_key * 3600.0
-        conn = self._connect()
-        try:
-            h_row = conn.execute(
-                """
-                SELECT seq, author, scope, thread_id, created_at
-                FROM collab_posts
-                WHERE expires_at > ? AND created_at >= ? AND kind = 'handoff'
-                ORDER BY seq DESC
-                LIMIT 1
-                """,
-                (now, cutoff),
-            ).fetchone()
-            act_cnt = int(
-                conn.execute("SELECT COUNT(*) FROM activity_trail WHERE created_at >= ?", (cutoff,)).fetchone()[0]
-            )
-            last_act = conn.execute(
-                "SELECT seq, author, scope, action, ok, created_at FROM activity_trail WHERE created_at >= ? ORDER BY seq DESC LIMIT 1",
-                (cutoff,),
-            ).fetchone()
-            if h_row is None and act_cnt == 0:
-                with self._beacon_lock:
-                    if self._beacon_gen == gen_before:
-                        if len(self._beacon_cache) >= 32:
-                            self._beacon_cache.clear()
-                        self._beacon_cache[age_key] = (gen_before, now, None)
-                return None
-            out: dict[str, Any] = {
-                "has_handoff": h_row is not None,
-                "handoff_seq": int(h_row["seq"]) if h_row is not None else None,
-                "handoff_author": str(h_row["author"]) if h_row is not None else "",
-                "handoff_scope": str(h_row["scope"]) if h_row is not None else "",
-                "handoff_thread": str(h_row["thread_id"]) if h_row is not None else "",
-                "handoff_age_min": max(0, int((now - float(h_row["created_at"])) // 60)) if h_row is not None else None,
-                "recent_activity_count": act_cnt,
-                "last_actor": str(last_act["author"]) if last_act is not None else "",
-                "last_scope": str(last_act["scope"]) if last_act is not None else "",
-                "last_action": str(last_act["action"]) if last_act is not None else "",
-                "last_age_min": max(0, int((now - float(last_act["created_at"])) // 60)) if last_act is not None else None,
-            }
-            with self._beacon_lock:
-                if self._beacon_gen == gen_before:
-                    if len(self._beacon_cache) >= 32:
-                        self._beacon_cache.clear()
-                    self._beacon_cache[age_key] = (gen_before, now, dict(out))
-            return out
-        finally:
-            conn.close()
+            if allow_stale and age_key in self._beacon_last:
+                has_last = True
+                prev = self._beacon_last[age_key]
+                stale_val = dict(prev) if prev is not None else None
+        if allow_stale and has_last:
+            if not self._beacon_query_lock.acquire(blocking=False):
+                return stale_val
+            try:
+                if not self._act_idle.is_set():
+                    self._act_wake.set()
+                    if not self._act_idle.wait(timeout=0.05):
+                        return stale_val
+                return self._query_hot_handoff_beacon_locked(age_key, timeout_sec=0.05)
+            except sqlite3.OperationalError:
+                return stale_val
+            finally:
+                self._beacon_query_lock.release()
+        with self._beacon_query_lock:
+            return self._query_hot_handoff_beacon_locked(age_key)
 
     def stats(self) -> dict[str, Any]:
         """Return compact counts for /ui overview and diagnostics."""

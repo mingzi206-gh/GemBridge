@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import concurrent.futures
 from dataclasses import dataclass
 import fnmatch
 import hmac
@@ -672,6 +673,11 @@ def _authenticate_bearer(ctx: GatewayContext, request: Request, tok: str, ip: st
     return None
 
 
+_AUTH_FAST_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="gembridge-auth-fast"
+)
+
+
 async def _authenticate_bearer_async(ctx: GatewayContext, request: Request, tok: str, ip: str) -> CallerIdentity | None:
     if not tok:
         return None
@@ -683,13 +689,14 @@ async def _authenticate_bearer_async(ctx: GatewayContext, request: Request, tok:
         handled, fast_info = fast_fn(tok)
         if handled:
             return _identity_from_oauth_info(fast_info) if fast_info else None
+    loop = asyncio.get_running_loop()
     resolve_fn = getattr(ctx.oauth_store, "resolve_access_token", None)
     if callable(resolve_fn):
-        info = await asyncio.to_thread(resolve_fn, tok)
+        info = await loop.run_in_executor(_AUTH_FAST_EXECUTOR, resolve_fn, tok)
         if not info:
             return None
         return _identity_from_oauth_info(info)
-    if await asyncio.to_thread(ctx.oauth_store.verify_access_token, tok):
+    if await loop.run_in_executor(_AUTH_FAST_EXECUTOR, ctx.oauth_store.verify_access_token, tok):
         return CallerIdentity(
             auth_kind="oauth",
             principal_id="oauth:unknown",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import concurrent.futures
 from pathlib import Path
 import threading
 import time
@@ -32,6 +33,11 @@ from .transport import (
     handle_mcp_delete as _handle_mcp_delete,
     handle_mcp_get as _handle_mcp_get,
     handle_mcp_post as _handle_mcp_post,
+)
+
+
+_MCP_FAST_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=6, thread_name_prefix="gembridge-mcp-fast"
 )
 
 
@@ -105,6 +111,7 @@ class MCPServerRuntime:
         self._unauth_delete_hits: dict[str, collections.deque[float]] = {}
         self._unauth_delete_audit_lock = threading.Lock()
         self._unauth_delete_audit_last: dict[str, float] = {}
+        self._fast_executor = _MCP_FAST_EXECUTOR
 
     def on_hub_tools_changed(self) -> int:
         with self._tools_cache_lock:
@@ -270,10 +277,13 @@ class MCPServerRuntime:
                 self._session_clients.pop(k, None)
         self._prune_idle_write_sems_by_sid(session_id)
 
+    async def run_in_fast_executor(self, fn: Callable[..., Any], *args: Any) -> Any:
+        return await asyncio.get_running_loop().run_in_executor(self._fast_executor, fn, *args)
+
     async def run_check_auth(self, request: Request) -> tuple[bool, JSONResponse | None]:
         if self.check_auth_async is not None:
             return await self.check_auth_async(request)
-        return await asyncio.to_thread(self.check_auth, request)
+        return await self.run_in_fast_executor(self.check_auth, request)
 
     def normalize_state_dict(self, raw: dict[str, Any]) -> dict[str, Any]:
         eff_ws_raw = raw.get("workspace_root", self.workspace_root)

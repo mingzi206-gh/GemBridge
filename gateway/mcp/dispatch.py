@@ -870,7 +870,7 @@ async def handle_jsonrpc_message(
         session_id = f"lagk_mcp_{secrets.token_hex(16)}"
         rt.remember_issued_session(session_id)
         rt.remember_session_client_name(orig_request, session_id, params)
-        st = await asyncio.to_thread(rt.runtime_state)
+        st = await rt.run_in_fast_executor(rt.runtime_state)
         eff_profile = resolve_mcp_effective_profile(rt, orig_request, st)
         ep_path = str(getattr(getattr(orig_request, "state", None), "mcp_endpoint_path", "/mcp") or "/mcp")
         result = {

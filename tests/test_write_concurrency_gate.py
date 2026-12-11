@@ -56,11 +56,14 @@ async def _asgi_req(
     resp_headers: dict[str, str] = {}
     chunks: list[bytes] = []
 
-    async def receive() -> dict[str, Any]:
+    resp_done = asyncio.Event()
+
+    async def receive() -> dict:
         nonlocal sent
         if not sent:
             sent = True
             return {"type": "http.request", "body": body, "more_body": False}
+        await resp_done.wait()
         return {"type": "http.disconnect"}
 
     async def send(msg: dict[str, Any]) -> None:
@@ -69,6 +72,8 @@ async def _asgi_req(
             status = int(msg["status"])
             resp_headers.update({k.decode("latin-1").lower(): v.decode("latin-1") for k, v in msg.get("headers") or []})
         elif msg["type"] == "http.response.body":
+            if not msg.get("more_body", False):
+                resp_done.set()
             chunks.append(msg.get("body", b""))
 
     await app(scope, receive, send)

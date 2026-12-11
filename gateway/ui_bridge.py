@@ -725,24 +725,47 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
     }
 
 
-_DESKTOP_CLIS_TTL_SEC = 60.0
+_DESKTOP_CLIS_TTL_SEC = 600.0
 _DESKTOP_CLIS_LOCK = threading.Lock()
+_DESKTOP_CLIS_FLIGHT_LOCK = threading.Lock()
 _DESKTOP_CLIS_CACHE: dict[str, tuple[float, list[str]]] = {}
 
 
 def _detect_desktop_clis_cached() -> list[str]:
     path_env = os.environ.get("PATH", "")
     now = time.monotonic()
+    stale_val: list[str] | None = None
     with _DESKTOP_CLIS_LOCK:
         hit = _DESKTOP_CLIS_CACHE.get(path_env)
-        if hit is not None and (now - hit[0]) < _DESKTOP_CLIS_TTL_SEC:
-            return list(hit[1])
-    found = [cli for cli in ("agent-desktop",) if shutil.which(cli)]
-    with _DESKTOP_CLIS_LOCK:
-        if len(_DESKTOP_CLIS_CACHE) >= 16:
-            _DESKTOP_CLIS_CACHE.clear()
-        _DESKTOP_CLIS_CACHE[path_env] = (time.monotonic(), list(found))
-    return found
+        if hit is not None:
+            if (now - hit[0]) < _DESKTOP_CLIS_TTL_SEC:
+                return list(hit[1])
+            stale_val = list(hit[1])
+    if stale_val is not None:
+        if not _DESKTOP_CLIS_FLIGHT_LOCK.acquire(blocking=False):
+            return stale_val
+        try:
+            found = [cli for cli in ("agent-desktop",) if shutil.which(cli)]
+            with _DESKTOP_CLIS_LOCK:
+                if len(_DESKTOP_CLIS_CACHE) >= 16 and path_env not in _DESKTOP_CLIS_CACHE:
+                    _DESKTOP_CLIS_CACHE.clear()
+                _DESKTOP_CLIS_CACHE[path_env] = (time.monotonic(), list(found))
+            return found
+        except Exception:
+            return stale_val
+        finally:
+            _DESKTOP_CLIS_FLIGHT_LOCK.release()
+    with _DESKTOP_CLIS_FLIGHT_LOCK:
+        with _DESKTOP_CLIS_LOCK:
+            hit = _DESKTOP_CLIS_CACHE.get(path_env)
+            if hit is not None:
+                return list(hit[1])
+        found = [cli for cli in ("agent-desktop",) if shutil.which(cli)]
+        with _DESKTOP_CLIS_LOCK:
+            if len(_DESKTOP_CLIS_CACHE) >= 16 and path_env not in _DESKTOP_CLIS_CACHE:
+                _DESKTOP_CLIS_CACHE.clear()
+            _DESKTOP_CLIS_CACHE[path_env] = (time.monotonic(), list(found))
+        return found
 
 
 def _detect_external_memory_servers(ctx: GatewayContext) -> list[str]:
@@ -822,7 +845,7 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
         "is_broad_workspace": cfg.is_broad_root_dir(snap["workspace_root"]),
         "mount_aliases": mount_aliases,
         "hub_summary": hub_summary,
-        "handoff_beacon": ctx.collab.get_hot_handoff_beacon(max_age_hours=24.0),
+        "handoff_beacon": ctx.collab.get_hot_handoff_beacon(max_age_hours=24.0, allow_stale=True),
         "shell_dialect": _get_shell_dialect(ctx),
         "os": sys.platform,
         "allowed_tools": allowed,
