@@ -504,6 +504,15 @@ class GatewayContext:
     rules_index_cache: collections.OrderedDict[str, tuple[tuple[tuple[str, int], ...], list[Any]]] = field(
         default_factory=collections.OrderedDict, repr=False
     )
+    priority_skills: tuple[str, ...] = ()
+    deprioritized_skills: tuple[str, ...] = ()
+    skills_cache_lock: threading.Lock = field(default_factory=threading.Lock)
+    skills_session_cache: collections.OrderedDict[str, set[str]] = field(
+        default_factory=collections.OrderedDict, repr=False
+    )
+    skills_index_cache: collections.OrderedDict[Any, tuple[Any, list[Any]]] = field(
+        default_factory=collections.OrderedDict, repr=False
+    )
     _rg_engine_cache: tuple[str, str, float, str] | None = field(default=None, repr=False)
     _home_dir_canon_key: str = field(default="", repr=False)
 
@@ -1563,6 +1572,8 @@ def init_context(
         2048,
         131072,
     )
+    priority_skills = cfg.parse_skill_pattern_list(get_setting("TASK_GATEWAY_PRIORITY_SKILLS", ""))
+    deprioritized_skills = cfg.parse_skill_pattern_list(get_setting("TASK_GATEWAY_DEPRIORITIZED_SKILLS", ""))
     init_vision_provider = vision_bridge.normalize_vision_provider(get_setting("TASK_GATEWAY_VISION_PROVIDER", "off"))
     init_vision_base_url = vision_bridge.validate_vision_base_url(get_setting("TASK_GATEWAY_VISION_BASE_URL", ""))
     init_vision_model = vision_bridge.validate_vision_model(get_setting("TASK_GATEWAY_VISION_MODEL", ""))
@@ -1673,6 +1684,8 @@ def init_context(
         max_batch_read_total_lines=max_batch_read_total_lines,
         rules_max_file_bytes=rules_max_file_bytes,
         rules_max_call_bytes=rules_max_call_bytes,
+        priority_skills=priority_skills,
+        deprioritized_skills=deprioritized_skills,
         trusted_proxy_hops=trusted_proxy_hops,
         limit_concurrency=limit_concurrency,
         protect_subdir_governance=protect_subdir_governance,

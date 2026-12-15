@@ -13,6 +13,7 @@ from starlette.responses import JSONResponse
 
 from .. import config as cfg
 from .. import rules_loader
+from .. import skills_loader
 from .. import mcp_server
 from .. import memory_store
 from .. import office_ops
@@ -317,7 +318,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
     include_raw = (request.query_params.get("include") or "").strip()
     if include_raw:
         requested = [s.strip().lower() for s in include_raw.split(",") if s.strip()]
-        valid_sections = ("tree", "git", "runtime", "ports", "hub", "memory", "docs")
+        valid_sections = ("tree", "git", "runtime", "ports", "hub", "memory", "docs", "skills")
         wanted = [s for s in dict.fromkeys(requested) if s in valid_sections]
         try:
             tree_max = max(10, min(120, int(request.query_params.get("tree_max_entries", "60"))))
@@ -377,6 +378,17 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
                                     )
                                 except Exception:
                                     pass
+                elif sec_name == "skills":
+                    data = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            skills_loader.maybe_attach_skills,
+                            ctx,
+                            request,
+                            project_res=proj_res,
+                            explicit=True,
+                        ),
+                        timeout=2.5,
+                    )
                 else:
                     return sec_name, {"ok": False, "error": f"Unknown section: {sec_name}"}
                 return sec_name, data
@@ -430,6 +442,24 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
             auto_h = await asyncio.to_thread(_collect_auto_handoff)
             if auto_h is not None:
                 spec_payload["auto_handoff"] = auto_h
+        except Exception:
+            pass
+
+    if "skills" not in spec_payload:
+        try:
+            sk_res = await asyncio.to_thread(
+                skills_loader.maybe_attach_skills,
+                ctx,
+                request,
+                project_res=proj_res,
+                explicit=False,
+            )
+            if isinstance(sk_res, tuple):
+                sk_items, sk_trunc, sk_total = sk_res
+                spec_payload["available_skills"] = sk_items
+                if sk_trunc:
+                    spec_payload["skills_truncated"] = True
+                    spec_payload["skills_total_count"] = sk_total
         except Exception:
             pass
 

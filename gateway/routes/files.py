@@ -21,6 +21,7 @@ from starlette.responses import JSONResponse
 
 from .. import code_tools
 from .. import rules_loader
+from .. import skills_loader
 from .. import vision_bridge
 from ..context import PY_SEARCH_SKIP_DIRS, GatewayContext
 from ..exec_policy import (
@@ -566,6 +567,22 @@ async def handle_files_list(ctx: GatewayContext, request: Request) -> JSONRespon
                 f"Directory listing {'timed out' if timed_out else 'truncated'} at {len(entries)} entries; "
                 "narrow path or reduce depth."
             )
+        try:
+            sk_list = await asyncio.to_thread(
+                skills_loader.maybe_attach_skills,
+                ctx,
+                request,
+                target_paths=[rel],
+                explicit=False,
+            )
+            if isinstance(sk_list, tuple):
+                sk_items, sk_trunc, sk_total = sk_list
+                resp_body["available_skills"] = sk_items
+                if sk_trunc:
+                    resp_body["skills_truncated"] = True
+                    resp_body["skills_total_count"] = sk_total
+        except Exception:
+            pass
         return JSONResponse(resp_body)
     except PermissionError as e:
         audit_event(ctx, ip, "GET", "/v1/files/list", 403, {"error": str(e)})
@@ -1331,6 +1348,23 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
             )
             if mem_files_rb:
                 resp_batch_read["applicable_memory_files"] = mem_files_rb
+        try:
+            raw_paths_rb = [str(it.get("path") or "").strip() for it in items if isinstance(it, dict) and str(it.get("path") or "").strip()]
+            sk_rb = await asyncio.to_thread(
+                skills_loader.maybe_attach_skills,
+                ctx,
+                request,
+                target_paths=raw_paths_rb or None,
+                explicit=False,
+            )
+            if isinstance(sk_rb, tuple):
+                sk_items, sk_trunc, sk_total = sk_rb
+                resp_batch_read["available_skills"] = sk_items
+                if sk_trunc:
+                    resp_batch_read["skills_truncated"] = True
+                    resp_batch_read["skills_total_count"] = sk_total
+        except Exception:
+            pass
         return JSONResponse(resp_batch_read)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
@@ -1379,6 +1413,22 @@ async def handle_files_read(ctx: GatewayContext, request: Request) -> JSONRespon
             )
             if mem_files_r:
                 resp_payload["applicable_memory_files"] = mem_files_r
+        try:
+            sk_r = await asyncio.to_thread(
+                skills_loader.maybe_attach_skills,
+                ctx,
+                request,
+                target_paths=[raw_path] if raw_path else None,
+                explicit=False,
+            )
+            if isinstance(sk_r, tuple):
+                sk_items, sk_trunc, sk_total = sk_r
+                resp_payload["available_skills"] = sk_items
+                if sk_trunc:
+                    resp_payload["skills_truncated"] = True
+                    resp_payload["skills_total_count"] = sk_total
+        except Exception:
+            pass
         audit_event(ctx, ip, "POST", "/v1/files/read", 200, audit_meta)
         return JSONResponse(resp_payload)
     except BodyTooLargeError as e:

@@ -693,6 +693,21 @@ def clamp_rules_max_call_bytes(raw: Any) -> int:
     return max(2048, min(131072, val))
 
 
+def parse_skill_pattern_list(raw: Any) -> tuple[str, ...]:
+    """Parse comma-separated skill name/glob patterns into a deduplicated lowercase tuple."""
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple, set)):
+        parts = [str(x).strip().lower() for x in raw]
+    else:
+        parts = [p.strip().lower() for p in str(raw).split(",")]
+    seen: dict[str, None] = {}
+    for p in parts:
+        if p:
+            seen[p] = None
+    return tuple(seen.keys())
+
+
 _PUBLIC_URL_PLACEHOLDER_HOSTS = ("your-host", "your-tailnet")
 
 

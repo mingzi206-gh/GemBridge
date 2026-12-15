@@ -24,9 +24,9 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "include": {
                     "type": "array",
-                    "maxItems": 7,
-                    "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub", "memory", "docs"]},
-                    "description": "Sections: tree, git, runtime, ports, hub, memory, docs.",
+                    "maxItems": 8,
+                    "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub", "memory", "docs", "skills"]},
+                    "description": "Sections: tree, git, runtime, ports, hub, memory, docs, skills.",
                 },
                 "tree_max_entries": {"type": "integer", "minimum": 10, "maximum": 120},
                 "path": {"type": "string", "description": "Subdir or @mount to scope tree/git/memory."},

@@ -263,6 +263,11 @@ PROTECTED_RULE_DIR_PREFIXES = (
     ".cursor/rules/",
     ".github/instructions/",
     ".gemini/rules/",
+    ".agents/skills/",
+    ".codex/skills/",
+    ".claude/skills/",
+    ".gemini/skills/",
+    ".cursor/skills/",
 )
 
 
@@ -1542,8 +1547,8 @@ def resolve_workspace_path_with_root(
             )
         if eff_prof != "power" and is_protected_rule_dir_path(low_rel):
             raise GatewayPermissionError(
-                f"Write protected rule file: {raw_path}",
-                hint="Path-scoped rule directories (.claude/rules/, .cursor/rules/, .github/instructions/, .gemini/rules/) are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
+                f"Write protected rule/skill file: {raw_path}",
+                hint="Protected rule and skill directories (.claude/rules/, .cursor/rules/, .github/instructions/, .gemini/rules/, .agents/skills/, .codex/skills/, .claude/skills/, .gemini/skills/, .cursor/skills/) are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
             )
         if ctx.protect_subdir_governance:
             if resolved.name.lower() in SUBDIR_GOVERNANCE_NAMES or any(
