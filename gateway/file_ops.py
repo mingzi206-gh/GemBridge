@@ -1724,7 +1724,13 @@ async def _execute_multi_file_patch(
     return JSONResponse(resp_body)
 
 
-def _validate_recursive_delete_subtree(ctx: GatewayContext, target_dir: Path, base_root: Path) -> None:
+def _validate_recursive_delete_subtree(
+    ctx: GatewayContext,
+    target_dir: Path,
+    base_root: Path,
+    *,
+    effective_profile: str | None = None,
+) -> None:
     """Pre-scan subtree without following links; block symlinks, junctions, sensitive files, hardlinks."""
     seen = 0
     for root_s, dirnames, filenames in os.walk(target_dir, followlinks=False):

@@ -2021,7 +2021,7 @@ async def handle_files_delete(ctx: GatewayContext, request: Request) -> JSONResp
                             or (len(resolved.parts) == 2 and resolved.parts[1].lower() in ("users", "home"))
                         ):
                             return None, "", 403, f"Refusing recursive delete of protected system or home directory: {rel}", "", {}
-                        _validate_recursive_delete_subtree(ctx, resolved, base_root)
+                        _validate_recursive_delete_subtree(ctx, resolved, base_root, effective_profile=eff_profile)
                         cp_local = _safe_create_checkpoint(
                             ctx, "files_delete", [(resolved, rel)], effective_profile=eff_profile
                         )
