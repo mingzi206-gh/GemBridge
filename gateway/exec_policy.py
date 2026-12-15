@@ -853,7 +853,7 @@ def _validate_git_path_arg(
             if protected_root is not None and not disp_rel.startswith("@") and disp_rel.lower() in protected_root:
                 raise GatewayPermissionError(
                     f"Write protected governance file: {arg}",
-                    hint="Root AGENTS.md and CLAUDE.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
+                    hint="Root AGENTS.md, CLAUDE.md, and GEMINI.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
                 )
         return
     if allow_rev_colon and "/" not in s and "\\" not in s and ":" not in s and (s.endswith("...") or s.endswith("..")):
@@ -866,7 +866,7 @@ def _validate_git_path_arg(
     if protected_root is not None and not disp_rel.startswith("@") and disp_rel.lower() in protected_root:
         raise GatewayPermissionError(
             f"Write protected governance file: {arg}",
-            hint="Root AGENTS.md and CLAUDE.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
+            hint="Root AGENTS.md, CLAUDE.md, and GEMINI.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
         )
 
 

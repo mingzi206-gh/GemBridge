@@ -20,6 +20,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from .. import code_tools
+from .. import rules_loader
 from .. import vision_bridge
 from ..context import PY_SEARCH_SKIP_DIRS, GatewayContext
 from ..exec_policy import (
@@ -479,7 +480,7 @@ def _execute_files_read_sync(
     )
     content = ctx.redact("\n".join(formatted_lines))
     etag = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
-    audit_meta: dict[str, Any] = {"path": rel, "lines": f"{start_line}-{actual_end}"}
+    audit_meta: dict[str, Any] = {"path": rel, "lines": f"{start_line}-{actual_end}", "_resolved": resolved}
     if matched_symbol is not None:
         audit_meta["symbol"] = matched_symbol.get("name")
     resp_payload: dict[str, Any] = {
@@ -845,7 +846,11 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
                         )
                     if sc >= 400:
                         return {"ok": False, "index": idx, "type": "read", "status": sc, **payload}
-                    return {"index": idx, "type": "read", **payload}
+                    out_read: dict[str, Any] = {"index": idx, "type": "read", **payload}
+                    res_p = _audit.get("_resolved") if isinstance(_audit, dict) else None
+                    if isinstance(res_p, Path):
+                        out_read["_resolved_path"] = res_p
+                    return out_read
                 if qtype == "git":
                     raw_args = q.get("args")
                     if not isinstance(raw_args, list) or not raw_args or not all(isinstance(a, str) for a in raw_args):
@@ -960,6 +965,13 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
                     ),
                 )
 
+        read_targets_sb: list[Path] = []
+        for item in raw_results:
+            if isinstance(item, dict) and "_resolved_path" in item:
+                rp_obj = item.pop("_resolved_path", None)
+                if isinstance(rp_obj, Path) and not item.get("unchanged"):
+                    read_targets_sb.append(rp_obj)
+
         raw_sizes = [len(json.dumps(item, ensure_ascii=False)) for item in raw_results]
         budget_truncated = sum(raw_sizes) > max_total_chars
         if not budget_truncated:
@@ -998,6 +1010,14 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
                 "One or more batch queries were truncated or timed out; "
                 "narrow paths or inspect per-query warnings for full coverage."
             )
+        inc_rules_sb = body.get("include_rules") if isinstance(body.get("include_rules"), bool) else None
+        if read_targets_sb and rules_loader.should_auto_load_rules(ctx, request, inc_rules_sb):
+            sid_sb = (request.headers.get("mcp-session-id") or "").strip()
+            mem_files_sb = await asyncio.to_thread(
+                rules_loader.collect_applicable_rules, ctx, read_targets_sb, session_id=sid_sb
+            )
+            if mem_files_sb:
+                resp_batch["applicable_memory_files"] = mem_files_sb
         return JSONResponse(resp_batch)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
@@ -1291,9 +1311,10 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                     results[idx] = {"ok": False, "path": raw_p, "error": ctx.redact(str(exc))}
                 except Exception as exc:
                     results[idx] = {"ok": False, "path": raw_p, "error": ctx.redact(str(exc))}
-            return [r for r in results if r is not None], budget_exhausted
+            read_resolved_paths = [p["resolved"] for p in plans if isinstance(p.get("resolved"), Path)]
+            return [r for r in results if r is not None], budget_exhausted, read_resolved_paths
 
-        results, budget_exhausted = await asyncio.to_thread(_process_batch)
+        results, budget_exhausted, read_resolved_paths = await asyncio.to_thread(_process_batch)
         ok_cnt = sum(1 for r in results if r.get("ok"))
         audit_event(ctx, ip, "POST", "/v1/files/read_batch", 200, {"count": len(items), "requested": len(items), "succeeded": ok_cnt})
         resp_batch_read: dict[str, Any] = {"ok": True, "count": len(results), "succeeded": ok_cnt, "results": results}
@@ -1302,6 +1323,14 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                 "One or more batch items returned partial slices or hit the batch line budget; "
                 "check per-item has_more/next_start_line before editing."
             )
+        inc_rules_rb = body.get("include_rules") if isinstance(body.get("include_rules"), bool) else None
+        if read_resolved_paths and rules_loader.should_auto_load_rules(ctx, request, inc_rules_rb):
+            sid_rb = (request.headers.get("mcp-session-id") or "").strip()
+            mem_files_rb = await asyncio.to_thread(
+                rules_loader.collect_applicable_rules, ctx, read_resolved_paths, session_id=sid_rb
+            )
+            if mem_files_rb:
+                resp_batch_read["applicable_memory_files"] = mem_files_rb
         return JSONResponse(resp_batch_read)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
@@ -1336,6 +1365,20 @@ async def handle_files_read(ctx: GatewayContext, request: Request) -> JSONRespon
         )
         if sc != 200:
             return JSONResponse(resp_payload, status_code=sc)
+        resolved_read = audit_meta.pop("_resolved", None)
+        inc_rules_r = body.get("include_rules") if isinstance(body.get("include_rules"), bool) else None
+        is_unchanged = bool(resp_payload.get("unchanged"))
+        if (
+            isinstance(resolved_read, Path)
+            and (not is_unchanged or inc_rules_r is True)
+            and rules_loader.should_auto_load_rules(ctx, request, inc_rules_r)
+        ):
+            sid_r = (request.headers.get("mcp-session-id") or "").strip()
+            mem_files_r = await asyncio.to_thread(
+                rules_loader.collect_applicable_rules, ctx, [resolved_read], session_id=sid_r
+            )
+            if mem_files_r:
+                resp_payload["applicable_memory_files"] = mem_files_r
         audit_event(ctx, ip, "POST", "/v1/files/read", 200, audit_meta)
         return JSONResponse(resp_payload)
     except BodyTooLargeError as e:

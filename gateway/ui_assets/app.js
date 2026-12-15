@@ -431,6 +431,11 @@ function applyStaticLabels() {
   setText("ws-clip-badge", L.wsClipBadge);
   setText("ws-clip-desc", L.wsClipDesc);
   setText("ws-ro-hints-title", L.wsRoHintsTitle);
+  setText("ws-auto-rules-title", L.wsAutoRulesTitle);
+  setText("ws-auto-rules-desc", L.wsAutoRulesDesc);
+  setText("ws-auto-rules-opt-auto", L.wsAutoRulesOptAuto);
+  setText("ws-auto-rules-opt-on", L.wsAutoRulesOptOn);
+  setText("ws-auto-rules-opt-off", L.wsAutoRulesOptOff);
   setText("ws-ro-hints-desc", L.wsRoHintsDesc);
   setText("ws-ro-hints-connectors-link", L.ovGeminiTipOpenBtn);
   setText("ov-gemini-tip-title", L.ovGeminiTipTitle);
@@ -1472,6 +1477,22 @@ function renderWorkspace(d) {
   if (roHintsBadge) {
     roHintsBadge.className = roHintsOn ? "pill warn" : "pill";
     roHintsBadge.textContent = roHintsOn ? L.wsRoHintsOn : L.wsRoHintsOff;
+  }
+
+  const autoRulesMode = String(d.auto_load_rules || "auto").toLowerCase();
+  const autoRulesSel = document.getElementById("ws-auto-rules-select");
+  if (autoRulesSel && autoRulesSel.value !== autoRulesMode) {
+    autoRulesSel.value = autoRulesMode;
+  }
+  const autoRulesBadge = document.getElementById("ws-auto-rules-badge");
+  if (autoRulesBadge) {
+    autoRulesBadge.className = autoRulesMode === "off" ? "pill" : "pill ok";
+    autoRulesBadge.textContent =
+      autoRulesMode === "on"
+        ? L.wsAutoRulesOptOn
+        : autoRulesMode === "off"
+          ? L.wsAutoRulesOptOff
+          : L.wsAutoRulesOptAuto;
   }
 
   const lanUiOn = !!d.ui_allow_lan;
@@ -4598,6 +4619,17 @@ if (collabForm) {
 }
 
 document.addEventListener("change", async (ev) => {
+  if (ev.target && ev.target.id === "ws-auto-rules-select") {
+    try {
+      const mode = String(ev.target.value || "auto").toLowerCase();
+      await apiPost("/_local/api/config", { auto_load_rules: mode });
+      showToast(I18N[curLang].toastAutoRulesSaved);
+      refresh(false);
+    } catch (e) {
+      showToast(String(e && e.message ? e.message : e), true);
+    }
+    return;
+  }
   const langSel = ev.target && ev.target.closest ? ev.target.closest("select[data-lang-select]") : null;
   if (langSel) {
     setLang(langSel.value);

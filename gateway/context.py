@@ -132,6 +132,7 @@ class RuntimeConfig:
         disabled_toolsets: tuple[str, ...] = (),
         auto_compact_large_outputs: bool = True,
         mcp_readonly_hints_all: bool = False,
+        auto_load_rules: str = "auto",
         vision_provider: str = "off",
         vision_base_url: str = "",
         vision_model: str = "",
@@ -161,6 +162,7 @@ class RuntimeConfig:
             self._builtin_memory_enabled = False
         self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
         self._mcp_readonly_hints_all = bool(mcp_readonly_hints_all)
+        self._auto_load_rules = cfg.normalize_auto_load_rules_mode(auto_load_rules)
         self._vision_provider = vision_bridge.normalize_vision_provider(vision_provider)
         self._vision_base_url = vision_bridge.validate_vision_base_url(vision_base_url)
         self._vision_model = vision_bridge.validate_vision_model(vision_model)
@@ -193,6 +195,7 @@ class RuntimeConfig:
                 "disabled_toolsets": self._disabled_toolsets,
                 "auto_compact_large_outputs": self._auto_compact_large_outputs,
                 "mcp_readonly_hints_all": self._mcp_readonly_hints_all,
+                "auto_load_rules": self._auto_load_rules,
                 "vision_provider": self._vision_provider,
                 "vision_base_url": self._vision_base_url,
                 "vision_model": self._vision_model,
@@ -276,6 +279,10 @@ class RuntimeConfig:
         with self._lock:
             return self._mcp_readonly_hints_all
 
+    def get_auto_load_rules(self) -> str:
+        with self._lock:
+            return self._auto_load_rules
+
     def get_vision_api_key(self) -> str:
         with self._lock:
             return self._vision_api_key
@@ -303,6 +310,7 @@ class RuntimeConfig:
         disabled_toolsets: tuple[str, ...] | list[str] | None = None,
         auto_compact_large_outputs: bool | None = None,
         mcp_readonly_hints_all: bool | None = None,
+        auto_load_rules: str | None = None,
         vision_provider: str | None = None,
         vision_base_url: str | None = None,
         vision_model: str | None = None,
@@ -355,6 +363,8 @@ class RuntimeConfig:
                 self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
             if mcp_readonly_hints_all is not None:
                 self._mcp_readonly_hints_all = bool(mcp_readonly_hints_all)
+            if auto_load_rules is not None:
+                self._auto_load_rules = cfg.normalize_auto_load_rules_mode(auto_load_rules, strict=True)
             if vision_provider is not None:
                 self._vision_provider = vision_bridge.normalize_vision_provider(vision_provider, strict=True)
             if vision_base_url is not None:
@@ -455,6 +465,8 @@ class GatewayContext:
     max_sync_proc_buf_bytes: int = MAX_SYNC_PROC_BUF_BYTES
     max_multi_patch_files: int = MAX_MULTI_PATCH_FILES
     max_recursive_delete_entries: int = MAX_RECURSIVE_DELETE_ENTRIES
+    rules_max_file_bytes: int = cfg.DEFAULT_RULES_MAX_FILE_BYTES
+    rules_max_call_bytes: int = cfg.DEFAULT_RULES_MAX_CALL_BYTES
 
     shutdown_event: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -485,6 +497,13 @@ class GatewayContext:
     )
     overview_cache_lock: threading.Lock = field(default_factory=threading.Lock)
     _native_overview_cache: dict[tuple[Any, ...], Any] = field(default_factory=dict, repr=False)
+    rules_cache_lock: threading.Lock = field(default_factory=threading.Lock)
+    rules_session_cache: collections.OrderedDict[str, dict[str, Any]] = field(
+        default_factory=collections.OrderedDict, repr=False
+    )
+    rules_index_cache: collections.OrderedDict[str, tuple[tuple[tuple[str, int], ...], list[Any]]] = field(
+        default_factory=collections.OrderedDict, repr=False
+    )
     _rg_engine_cache: tuple[str, str, float, str] | None = field(default=None, repr=False)
     _home_dir_canon_key: str = field(default="", repr=False)
 
@@ -1531,6 +1550,19 @@ def init_context(
     raw_auto_compact = get_setting("TASK_GATEWAY_AUTO_COMPACT", "1").strip().lower()
     init_auto_compact = raw_auto_compact not in ("0", "false", "off", "no")
     init_mcp_readonly_hints_all = _get_bool("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", False)
+    init_auto_load_rules = cfg.normalize_auto_load_rules_mode(get_setting("TASK_GATEWAY_AUTO_LOAD_RULES", "auto"))
+    rules_max_file_bytes = _get_int(
+        "TASK_GATEWAY_RULES_MAX_FILE_BYTES",
+        cfg.DEFAULT_RULES_MAX_FILE_BYTES,
+        1024,
+        65536,
+    )
+    rules_max_call_bytes = _get_int(
+        "TASK_GATEWAY_RULES_MAX_CALL_BYTES",
+        cfg.DEFAULT_RULES_MAX_CALL_BYTES,
+        2048,
+        131072,
+    )
     init_vision_provider = vision_bridge.normalize_vision_provider(get_setting("TASK_GATEWAY_VISION_PROVIDER", "off"))
     init_vision_base_url = vision_bridge.validate_vision_base_url(get_setting("TASK_GATEWAY_VISION_BASE_URL", ""))
     init_vision_model = vision_bridge.validate_vision_model(get_setting("TASK_GATEWAY_VISION_MODEL", ""))
@@ -1579,6 +1611,7 @@ def init_context(
         disabled_toolsets=init_disabled_toolsets,
         auto_compact_large_outputs=init_auto_compact,
         mcp_readonly_hints_all=init_mcp_readonly_hints_all,
+        auto_load_rules=init_auto_load_rules,
         vision_provider=init_vision_provider,
         vision_base_url=init_vision_base_url,
         vision_model=init_vision_model,
@@ -1638,6 +1671,8 @@ def init_context(
         max_file_write_bytes=max_file_write_bytes,
         max_output_chars=max_output_chars,
         max_batch_read_total_lines=max_batch_read_total_lines,
+        rules_max_file_bytes=rules_max_file_bytes,
+        rules_max_call_bytes=rules_max_call_bytes,
         trusted_proxy_hops=trusted_proxy_hops,
         limit_concurrency=limit_concurrency,
         protect_subdir_governance=protect_subdir_governance,

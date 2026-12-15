@@ -12,6 +12,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from .. import config as cfg
+from .. import rules_loader
 from .. import mcp_server
 from .. import memory_store
 from .. import office_ops
@@ -363,6 +364,19 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
                         asyncio.to_thread(collect_entry_docs_excerpt, ctx, entry_docs, 2500),
                         timeout=2.5,
                     )
+                    sid_spec = (request.headers.get("mcp-session-id") or "").strip()
+                    if sid_spec and isinstance(data, dict):
+                        for f_item in data.get("files") or ():
+                            if isinstance(f_item, dict) and not f_item.get("truncated") and f_item.get("etag"):
+                                try:
+                                    f_res, _, _, _ = resolve_workspace_path_with_root(
+                                        ctx, str(f_item.get("path") or ""), must_exist=True
+                                    )
+                                    rules_loader.mark_session_rule_loaded(
+                                        ctx, sid_spec, cfg._canonical_key(f_res), str(f_item["etag"])
+                                    )
+                                except Exception:
+                                    pass
                 else:
                     return sec_name, {"ok": False, "error": f"Unknown section: {sec_name}"}
                 return sec_name, data

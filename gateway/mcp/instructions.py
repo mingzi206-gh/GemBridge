@@ -158,7 +158,7 @@ def build_initialize_instructions(
         else "['tree','git','runtime','hub','docs']"
     )
     parts.append(
-        f"Orient in 1 call via workspace_spec(path=..., include={spec_includes}) (docs=AGENTS.md/CLAUDE.md); "
+        f"Orient in 1 call via workspace_spec(path=..., include={spec_includes}) (docs=AGENTS.md/CLAUDE.md/GEMINI.md); "
         "batch read/search/glob/outline/list/git in 1 RTT via files_search_batch or files_read_batch(symbol=...)."
     )
     ext_mem_raw = st.get("external_memory_servers")

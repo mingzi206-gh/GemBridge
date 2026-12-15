@@ -172,6 +172,7 @@ ENV_UPSERT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "TASK_GATEWAY_DISABLED_TOOLSETS",
         "TASK_GATEWAY_AUTO_COMPACT",
         "TASK_GATEWAY_MCP_READONLY_HINTS_ALL",
+        "TASK_GATEWAY_AUTO_LOAD_RULES",
         "TASK_GATEWAY_VISION_PROVIDER",
         "TASK_GATEWAY_VISION_BASE_URL",
         "TASK_GATEWAY_VISION_MODEL",
@@ -643,6 +644,53 @@ def get_mcp_readonly_hints_all(env_map: dict[str, str] | None = None, *, home: P
     (`/mcp/ro`, `writes_paused`, security profile, workspace jail) remain unchanged.
     """
     return _get_bool_flag("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", env_map=env_map, home=home, default=False)
+
+
+AUTO_LOAD_RULES_MODES: frozenset[str] = frozenset({"auto", "on", "off"})
+DEFAULT_RULES_MAX_FILE_BYTES = 20480
+DEFAULT_RULES_MAX_CALL_BYTES = 40960
+
+
+def normalize_auto_load_rules_mode(raw: Any, *, strict: bool = False) -> str:
+    """Normalize TASK_GATEWAY_AUTO_LOAD_RULES to `'auto'`, `'on'`, or `'off'`."""
+    val = str(raw if raw is not None else "").strip().lower()
+    if not val:
+        return "auto"
+    if val in ("1", "true", "yes", "on", "always"):
+        return "on"
+    if val in ("0", "false", "no", "off", "never"):
+        return "off"
+    if val == "auto":
+        return "auto"
+    if strict:
+        raise ValueError(f"Invalid auto_load_rules mode: {raw!r}; expected 'auto', 'on', or 'off'")
+    return "auto"
+
+
+def get_auto_load_rules_mode(env_map: dict[str, str] | None = None, *, home: Path | None = None) -> str:
+    """Return normalized TASK_GATEWAY_AUTO_LOAD_RULES (`'auto'`, `'on'`, or `'off'`)."""
+    raw = os.environ.get("TASK_GATEWAY_AUTO_LOAD_RULES")
+    if raw is None and env_map is not None:
+        raw = env_map.get("TASK_GATEWAY_AUTO_LOAD_RULES")
+    if raw is None:
+        raw = read_env_map(home).get("TASK_GATEWAY_AUTO_LOAD_RULES")
+    return normalize_auto_load_rules_mode(raw)
+
+
+def clamp_rules_max_file_bytes(raw: Any) -> int:
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_RULES_MAX_FILE_BYTES
+    return max(1024, min(65536, val))
+
+
+def clamp_rules_max_call_bytes(raw: Any) -> int:
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_RULES_MAX_CALL_BYTES
+    return max(2048, min(131072, val))
 
 
 _PUBLIC_URL_PLACEHOLDER_HOSTS = ("your-host", "your-tailnet")

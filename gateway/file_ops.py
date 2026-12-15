@@ -68,12 +68,13 @@ from .security import (
     _is_link_or_junction,
     _is_sensitive_path,
     audit_event,
+    is_protected_rule_dir_path,
     resolve_workspace_path,
     resolve_workspace_path_with_root,
 )
 
 _VALID_SEARCH_OUTPUT_MODES = frozenset({"content", "files_with_matches", "count"})
-_EXCERPT_ENTRY_DOC_NAMES = frozenset({"agents.md", "claude.md"})
+_EXCERPT_ENTRY_DOC_NAMES = frozenset({"agents.md", "claude.md", "gemini.md"})
 
 
 def _fallback_is_stat_link_or_junction(st: os.stat_result) -> bool:
@@ -1204,6 +1205,11 @@ def _checkpoint_path_validator(
         low_rel = rel_posix.lower()
         if not matched_prefix and low_rel in _effective_write_protected_root_files(ctx, effective_profile=effective_profile):
             return False
+        eff_prof = (
+            effective_profile if effective_profile is not None else ctx.runtime.get_security_profile()
+        ).strip().lower()
+        if eff_prof != "power" and is_protected_rule_dir_path(low_rel):
+            return False
         if ctx.protect_subdir_governance:
             if resolved.name.lower() in SUBDIR_GOVERNANCE_NAMES or any(
                 low_rel == sub or low_rel.endswith("/" + sub) for sub in SUBDIR_GOVERNANCE_SUBPATHS
@@ -1749,6 +1755,14 @@ def _validate_recursive_delete_subtree(ctx: GatewayContext, target_dir: Path, ba
                     f"Refusing recursive delete containing sensitive path: {p_rel}",
                     hint="Directories containing .git, .env, keys, or secret configs cannot be deleted recursively.",
                 )
+            eff_prof_del = (
+                effective_profile if effective_profile is not None else ctx.runtime.get_security_profile()
+            ).strip().lower()
+            if eff_prof_del != "power" and is_protected_rule_dir_path(p_rel):
+                raise GatewayPermissionError(
+                    f"Refusing recursive delete containing protected rule path: {p_rel}",
+                    hint="Path-scoped rule directories are write-protected in Standard/Read-Only mode; switch to Power mode in /ui.",
+                )
             if ctx.protect_subdir_governance:
                 low_rel = p_rel.lower()
                 if p_res.name.lower() in SUBDIR_GOVERNANCE_NAMES or any(
@@ -2021,7 +2035,7 @@ def collect_entry_docs_excerpt(
     entry_docs: Sequence[dict[str, Any] | str] | None,
     max_chars: int = 2500,
 ) -> dict[str, Any]:
-    """Return bounded, secret-redacted excerpt of AGENTS.md / CLAUDE.md only (never README.md)."""
+    """Return bounded, secret-redacted excerpt of AGENTS.md / CLAUDE.md / GEMINI.md only (never README.md)."""
     cap = max(200, min(8000, int(max_chars or 2500)))
     if not entry_docs:
         return {"count": 0, "total_chars": 0, "max_chars": cap, "truncated": False, "files": []}
@@ -2093,6 +2107,7 @@ def collect_entry_docs_excerpt(
             if has_end:
                 in_pem = False
         redacted = ctx.redact("\n".join(decoded_lines)).strip()
+        etag = hashlib.sha256(redacted.encode("utf-8")).hexdigest()[:16]
         doc_truncated = bytes_truncated
         if len(redacted) > remaining:
             doc_truncated = True
@@ -2122,6 +2137,7 @@ def collect_entry_docs_excerpt(
         files_out.append(
             {
                 "path": disp_rel,
+                "etag": etag,
                 "chars": len(excerpt),
                 "truncated": doc_truncated,
                 "content": excerpt,

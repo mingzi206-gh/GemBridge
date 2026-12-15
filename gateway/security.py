@@ -254,10 +254,28 @@ SAFE_ENGINEERING_TXT_NAMES = frozenset(
 )
 SAFE_ENGINEERING_TXT_PREFIXES = ("requirements", "constraints")
 ALWAYS_WRITE_PROTECTED_ROOT_FILES = {"active_sessions.md"}
-STANDARD_WRITE_PROTECTED_ROOT_FILES = {"agents.md", "claude.md"}
+STANDARD_WRITE_PROTECTED_ROOT_FILES = {"agents.md", "claude.md", "gemini.md"}
 WRITE_PROTECTED_ROOT_FILES = ALWAYS_WRITE_PROTECTED_ROOT_FILES | STANDARD_WRITE_PROTECTED_ROOT_FILES
-SUBDIR_GOVERNANCE_NAMES = {"agents.md", "claude.md", ".cursorrules", "copilot-instructions.md"}
+SUBDIR_GOVERNANCE_NAMES = {"agents.md", "claude.md", "gemini.md", ".cursorrules", "copilot-instructions.md"}
 SUBDIR_GOVERNANCE_SUBPATHS = (".vscode/tasks.json", ".claude/settings.json")
+PROTECTED_RULE_DIR_PREFIXES = (
+    ".claude/rules/",
+    ".cursor/rules/",
+    ".github/instructions/",
+    ".gemini/rules/",
+)
+
+
+def is_protected_rule_dir_path(rel_posix: str) -> bool:
+    """Return True if `rel_posix` resides inside a path-scoped agent rule directory."""
+    low = (rel_posix or "").replace("\\", "/").lower().strip("/")
+    if not low:
+        return False
+    for pref in PROTECTED_RULE_DIR_PREFIXES:
+        trimmed = pref.rstrip("/")
+        if low == trimmed or low.startswith(pref) or ("/" + pref) in low or low.endswith("/" + trimmed):
+            return True
+    return False
 
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 _IO_REPARSE_TAG_SYMLINK = 0xA000000C
@@ -1520,7 +1538,12 @@ def resolve_workspace_path_with_root(
         ):
             raise GatewayPermissionError(
                 f"Write protected governance file: {raw_path}",
-                hint="Root AGENTS.md and CLAUDE.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
+                hint="Root AGENTS.md, CLAUDE.md, and GEMINI.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
+            )
+        if eff_prof != "power" and is_protected_rule_dir_path(low_rel):
+            raise GatewayPermissionError(
+                f"Write protected rule file: {raw_path}",
+                hint="Path-scoped rule directories (.claude/rules/, .cursor/rules/, .github/instructions/, .gemini/rules/) are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
             )
         if ctx.protect_subdir_governance:
             if resolved.name.lower() in SUBDIR_GOVERNANCE_NAMES or any(

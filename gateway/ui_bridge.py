@@ -147,6 +147,7 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
         new_disabled_toolsets: tuple[str, ...] | None = None
         new_auto_compact: bool | None = None
         new_mcp_readonly_hints_all: bool | None = None
+        new_auto_load_rules: str | None = None
         new_vision_provider: str | None = None
         new_vision_base_url: str | None = None
         new_vision_model: str | None = None
@@ -195,6 +196,10 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
                 payload["mcp_readonly_hints_all"], "mcp_readonly_hints_all"
             )
             env_updates["TASK_GATEWAY_MCP_READONLY_HINTS_ALL"] = "1" if new_mcp_readonly_hints_all else "0"
+
+        if "auto_load_rules" in payload and payload["auto_load_rules"] is not None:
+            new_auto_load_rules = cfg.normalize_auto_load_rules_mode(payload["auto_load_rules"], strict=True)
+            env_updates["TASK_GATEWAY_AUTO_LOAD_RULES"] = new_auto_load_rules
 
         if "vision_provider" in payload and payload["vision_provider"] is not None:
             new_vision_provider = vision_bridge.normalize_vision_provider(payload["vision_provider"], strict=True)
@@ -342,6 +347,7 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             disabled_toolsets=new_disabled_toolsets,
             auto_compact_large_outputs=new_auto_compact,
             mcp_readonly_hints_all=new_mcp_readonly_hints_all,
+            auto_load_rules=new_auto_load_rules,
             vision_provider=new_vision_provider,
             vision_base_url=new_vision_base_url,
             vision_model=new_vision_model,
@@ -378,6 +384,7 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             "disabled_toolsets": list(updated_snap["disabled_toolsets"]),
             "auto_compact_large_outputs": updated_snap["auto_compact_large_outputs"],
             "mcp_readonly_hints_all": updated_snap["mcp_readonly_hints_all"],
+            "auto_load_rules": updated_snap["auto_load_rules"],
             "vision_provider": updated_snap["vision_provider"],
             "vision_base_url": updated_snap["vision_base_url"],
             "vision_model": updated_snap["vision_model"],
@@ -885,6 +892,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "disabled_toolsets": list(eff_disabled_toolsets),
         "auto_compact_large_outputs": eff_auto_compact,
         "mcp_readonly_hints_all": bool(snap.get("mcp_readonly_hints_all", False)),
+        "auto_load_rules": str(snap.get("auto_load_rules") or "auto"),
         "token_budget": token_budget,
         "vision_provider": str(snap.get("vision_provider") or "off"),
         "vision_base_url": str(snap.get("vision_base_url") or ""),

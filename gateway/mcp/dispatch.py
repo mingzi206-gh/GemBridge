@@ -294,6 +294,33 @@ def _should_emit_native_structured_content(
     return True
 
 
+def _is_web_ai_request(request: Request) -> bool:
+    """Return True if the request originates from a known Web-AI MCP client."""
+    req_state = getattr(request, "state", None)
+    caller = getattr(req_state, "caller_identity", None) if req_state is not None else None
+    if caller is not None:
+        if _is_web_ai_host(str(getattr(caller, "redirect_host", "") or "")):
+            return True
+        if _is_web_ai_name(str(getattr(caller, "client_name", "") or "")):
+            return True
+    if req_state is not None:
+        for attr in ("mcp_session_client_info_name", "mcp_session_client_name"):
+            if _is_web_ai_name(str(getattr(req_state, attr, "") or "")):
+                return True
+    hdrs = getattr(request, "headers", None)
+    if hdrs is not None:
+        for hdr_name in ("origin", "referer"):
+            raw_hdr = (hdrs.get(hdr_name) or "").strip()
+            if raw_hdr:
+                try:
+                    host = (urlparse(raw_hdr).hostname or "").strip().lower().rstrip(".")
+                except Exception:
+                    host = ""
+                if _is_web_ai_host(host):
+                    return True
+    return False
+
+
 def _should_coalesce_text_blocks(request: Request) -> bool:
     """Decide whether to coalesce multiple `type=='text'` content blocks on bridged Hub results.
 
@@ -429,6 +456,7 @@ async def dispatch_internal(
         "_orig_request": orig_request,
     }
     sub_req = Request(scope, _recv)
+    sub_req.state.is_web_ai_client = _is_web_ai_request(orig_request)
     orig_state = getattr(orig_request, "state", None)
     if orig_state is not None:
         sess_cname = getattr(orig_state, "mcp_session_client_name", None)

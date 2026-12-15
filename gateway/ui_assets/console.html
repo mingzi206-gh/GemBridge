@@ -435,6 +435,23 @@ __CONSOLE_CSS__
             <div class="panel-row">
               <div class="row-meta">
                 <div class="row-title">
+                  <span id="ws-auto-rules-title">Auto-load memory &amp; rule files</span>
+                  <span class="pill" id="ws-auto-rules-badge">Auto</span>
+                </div>
+                <div class="row-desc" id="ws-auto-rules-desc">Automatically attach AGENTS.md / CLAUDE.md / GEMINI.md and path-scoped .md rules on file reads (session-deduplicated).</div>
+              </div>
+              <div class="row-ctrl">
+                <select class="input" id="ws-auto-rules-select" aria-labelledby="ws-auto-rules-title" style="min-width:120px">
+                  <option value="auto" id="ws-auto-rules-opt-auto">Auto (Web AI)</option>
+                  <option value="on" id="ws-auto-rules-opt-on">On (All MCP)</option>
+                  <option value="off" id="ws-auto-rules-opt-off">Off</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="panel-row">
+              <div class="row-meta">
+                <div class="row-title">
                   <span id="ws-ui-access-title">Open console from other devices</span>
                   <span class="pill" id="ws-ui-access-badge">This device only</span>
                 </div>
