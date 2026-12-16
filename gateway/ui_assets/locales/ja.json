@@ -213,6 +213,7 @@
   "wsCtxSec": "コンテキスト・ルール・仮想スキル",
   "wsCtxSub": "Web AI 向けシームレス読込 (スマート信頼ゲート + @skill: 読取専用隔離)",
   "wsAutoCtxTitle": "ルールとスキル索引の自動読込",
+  "wsAutoCtxExpBadge": "実験的",
   "wsAutoCtxDesc": "AGENTS.md / CLAUDE.md / GEMINI.md、パス指定ルール、L0 スキル要約をセッション重複排除で単一 JSON に添付します。自動モードではローカル CLI を除外し、/mcp/ro では常にオフです。",
   "wsAutoCtxOptAuto": "自動 (Web AI)",
   "wsAutoCtxOptOn": "オン (全 MCP)",

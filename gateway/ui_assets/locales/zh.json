@@ -213,6 +213,7 @@
   "wsCtxSec": "上下文规则与虚拟技能（Skills）",
   "wsCtxSub": "面向网页 AI 的无痕规则与技能发现（智能信任门禁 + @skill: 只读隔离）",
   "wsAutoCtxTitle": "自动加载项目规则与技能索引",
+  "wsAutoCtxExpBadge": "实验性",
   "wsAutoCtxDesc": "在单一紧凑 JSON 信封内按会话去重附带 AGENTS.md / CLAUDE.md / GEMINI.md、路径作用域规则与 L0 技能摘要。自动模式下跳过本地 CLI，在 /mcp/ro 只读入口保持关闭。",
   "wsAutoCtxOptAuto": "自动（Web AI）",
   "wsAutoCtxOptOn": "开启（全部 MCP）",

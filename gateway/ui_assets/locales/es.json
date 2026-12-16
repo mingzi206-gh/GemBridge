@@ -213,6 +213,7 @@
   "wsCtxSec": "Contexto, reglas y habilidades virtuales",
   "wsCtxSub": "Carga transparente para Web AI con confianza inteligente y aislamiento @skill: solo lectura",
   "wsAutoCtxTitle": "Cargar reglas e índice de habilidades automáticamente",
+  "wsAutoCtxExpBadge": "Experimental",
   "wsAutoCtxDesc": "Adjunta AGENTS.md / CLAUDE.md / GEMINI.md, reglas por ruta y metadatos L0 de SKILL.md deduplicados por sesión en un único JSON compacto. Omite CLI locales en modo Auto y permanece desactivado en /mcp/ro.",
   "wsAutoCtxOptAuto": "Auto (Web AI)",
   "wsAutoCtxOptOn": "Activado (Todo MCP)",

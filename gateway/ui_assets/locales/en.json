@@ -213,6 +213,7 @@
   "wsCtxSec": "Context, rules & virtual skills",
   "wsCtxSub": "Ambient Web-AI grounding with Smart-Default Trust & @skill: RO isolation",
   "wsAutoCtxTitle": "Auto-load rules & skills index",
+  "wsAutoCtxExpBadge": "Experimental",
   "wsAutoCtxDesc": "Attach session-deduplicated AGENTS.md / CLAUDE.md / GEMINI.md, path-scoped rules, and L0 skill metadata inside a single compact JSON envelope. Skips local CLIs in Auto mode and stays OFF on /mcp/ro.",
   "wsAutoCtxOptAuto": "Auto (Web AI)",
   "wsAutoCtxOptOn": "On (All MCP)",

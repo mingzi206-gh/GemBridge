@@ -213,6 +213,7 @@
   "wsCtxSec": "컨텍스트, 규칙 및 가상 스킬",
   "wsCtxSub": "웹 AI용 자동 규칙/스킬 탐색 (스마트 신뢰 게이트 + @skill: 읽기 전용 격리)",
   "wsAutoCtxTitle": "규칙 및 스킬 인덱스 자동 로드",
+  "wsAutoCtxExpBadge": "실험적",
   "wsAutoCtxDesc": "AGENTS.md / CLAUDE.md / GEMINI.md, 경로 기반 규칙, L0 스킬 요약을 세션 중복 제거 후 단일 JSON으로 첨부합니다. 자동 모드에서는 로컬 CLI를 건너뛰며 /mcp/ro에서는 꺼집니다.",
   "wsAutoCtxOptAuto": "자동 (Web AI)",
   "wsAutoCtxOptOn": "켜짐 (모든 MCP)",
