@@ -572,6 +572,16 @@ class ContextSubstrate:
                 return
             self._project_cache.clear()
 
+    def _prune_empty_web_ttl_locked(self, pk: str, eff_prof: str) -> None:
+        prof_map = self._web_ttl_ledger.get(pk)
+        if not prof_map:
+            return
+        went = prof_map.get(eff_prof)
+        if went is not None and not went.delivered_docs and not went.delivered_l0_scopes:
+            prof_map.pop(eff_prof, None)
+        if not prof_map:
+            self._web_ttl_ledger.pop(pk, None)
+
     def _purge_web_ttl_by_sid_locked(self, principal_key: str | None, sid: str) -> None:
         target_pks = [principal_key] if principal_key else list(self._web_ttl_ledger.keys())
         for pk in target_pks:
@@ -738,7 +748,7 @@ class ContextSubstrate:
             if ent is not None and ent.delivered_docs.get(canon_key) == etag:
                 return True
             if web_ai and self._web_dedup_ttl_sec > 0:
-                pk, eff_prof, _sid = session_key
+                pk, eff_prof, sid = session_key
                 went = self._get_or_create_web_ttl_entry(pk, eff_prof, create=False)
                 if went is not None:
                     rec = went.delivered_docs.get(canon_key)
@@ -746,7 +756,11 @@ class ContextSubstrate:
                         stored_etag, delivered_at, _src_sid = rec
                         if (time.monotonic() - delivered_at) > self._web_dedup_ttl_sec:
                             went.delivered_docs.pop(canon_key, None)
+                            self._prune_empty_web_ttl_locked(pk, eff_prof)
                         elif stored_etag == etag:
+                            # Transfer owning sid without extending delivered_at so closing an older
+                            # ephemeral session does not purge an entry actively hit by a newer one.
+                            went.delivered_docs[canon_key] = (stored_etag, delivered_at, sid)
                             went.delivered_docs.move_to_end(canon_key)
                             self._web_ttl_doc_hits += 1
                             return True
@@ -766,7 +780,7 @@ class ContextSubstrate:
             if ent is not None and scope_key in ent.delivered_l0_scopes:
                 return True
             if web_ai and self._web_dedup_ttl_sec > 0:
-                pk, eff_prof, _sid = session_key
+                pk, eff_prof, sid = session_key
                 went = self._get_or_create_web_ttl_entry(pk, eff_prof, create=False)
                 if went is not None:
                     rec = went.delivered_l0_scopes.get(scope_key)
@@ -774,7 +788,9 @@ class ContextSubstrate:
                         delivered_at, _src_sid = rec
                         if (time.monotonic() - delivered_at) > self._web_dedup_ttl_sec:
                             went.delivered_l0_scopes.pop(scope_key, None)
+                            self._prune_empty_web_ttl_locked(pk, eff_prof)
                         else:
+                            went.delivered_l0_scopes[scope_key] = (delivered_at, sid)
                             went.delivered_l0_scopes.move_to_end(scope_key)
                             self._web_ttl_l0_hits += 1
                             return True

@@ -769,6 +769,8 @@ class TestContextSubstrateIntegration(unittest.TestCase):
         with self.assertRaises(ValueError):
             cfg.normalize_web_context_dedup_ttl_sec("-5", strict=True)
         with self.assertRaises(ValueError):
+            cfg.normalize_web_context_dedup_ttl_sec("999999", strict=True)
+        with self.assertRaises(ValueError):
             cfg.normalize_web_context_dedup_ttl_sec("bad", strict=True)
 
         with tempfile.TemporaryDirectory(prefix="gb_ctx_web_ttl_") as td:
@@ -879,11 +881,38 @@ class TestContextSubstrateIntegration(unittest.TestCase):
                         ["AGENTS.md"],
                     )
 
-                    # 9. purge_principal clears Web-AI TTL ledger
-                    app.state.ctx.context_engine.purge_principal()
-                    self.assertEqual(app.state.ctx.context_engine.get_dedup_stats()["web_ttl_principals"], 0)
+                    # 9. Cross-principal isolation, sid-ownership handoff on TTL hit, and lazy-expiry pruning
+                    eng = app.state.ctx.context_engine
+                    eng.purge_principal()
+                    eng.mark_doc_delivered(("oauth:famA", "power", "sid-a1"), "doc:x", "etag1", web_ai=True)
+                    # Different principal is isolated
+                    self.assertFalse(eng._has_delivered_doc(("oauth:famB", "power", "sid-b1"), "doc:x", "etag1", web_ai=True))
+                    # Newer session sid-a2 hits TTL entry -> transfers owning sid so purging sid-a1 keeps entry alive
+                    self.assertTrue(eng._has_delivered_doc(("oauth:famA", "power", "sid-a2"), "doc:x", "etag1", web_ai=True))
+                    eng.purge_session("oauth:famA", "sid-a1")
+                    self.assertTrue(eng._has_delivered_doc(("oauth:famA", "power", "sid-a3"), "doc:x", "etag1", web_ai=True))
+                    # Purging the current owning sid clears the entry and prunes empty principal shell
+                    eng.purge_session("oauth:famA", "sid-a3")
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 0)
+                    # Lazy expiry prunes empty principal/profile shells
+                    eng.mark_doc_delivered(("oauth:famC", "power", "sid-c1"), "doc:y", "etag2", web_ai=True)
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 1)
+                    fake_now[0] += 901.0
+                    self.assertFalse(eng._has_delivered_doc(("oauth:famC", "power", "sid-c2"), "doc:y", "etag2", web_ai=True))
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 0)
 
-                    # 10. workspace_spec(include=['docs']) handoff dedups AGENTS.md on a subsequent new Web-AI session
+                    # 10. invalidate_all(clear_sessions=True) and purge_principal clear Web-AI TTL ledger
+                    eng.mark_doc_delivered(("oauth:famD", "power", "sid-d1"), "doc:z", "etag3", web_ai=True)
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 1)
+                    eng.invalidate_all(clear_sessions=True)
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 0)
+
+                    eng.mark_doc_delivered(("oauth:famE", "power", "sid-e1"), "doc:z", "etag3", web_ai=True)
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 1)
+                    eng.purge_principal("oauth:famE")
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 0)
+
+                    # 11. workspace_spec(include=['docs']) handoff dedups AGENTS.md on a subsequent new Web-AI session
                     sc_sp, resp_sp = _run_req(
                         app,
                         "POST",
@@ -906,7 +935,7 @@ class TestContextSubstrateIntegration(unittest.TestCase):
             finally:
                 _close_ctx(app)
 
-            # 10. TTL=0 disables cross-session Web-AI fallback completely
+            # 12. TTL=0 disables cross-session Web-AI fallback completely
             app_off, tok_off = self._make_app(
                 ws,
                 home,

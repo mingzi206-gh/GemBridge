@@ -701,7 +701,13 @@ def normalize_web_context_dedup_ttl_sec(raw: Any, *, strict: bool = False) -> in
         if strict:
             raise ValueError(f"web_context_dedup_ttl_sec must be >= 0 (got {val})")
         return 0
-    return min(val, MAX_WEB_CONTEXT_DEDUP_TTL_SEC)
+    if val > MAX_WEB_CONTEXT_DEDUP_TTL_SEC:
+        if strict:
+            raise ValueError(
+                f"web_context_dedup_ttl_sec must be <= {MAX_WEB_CONTEXT_DEDUP_TTL_SEC} (got {val})"
+            )
+        return MAX_WEB_CONTEXT_DEDUP_TTL_SEC
+    return val
 
 
 def _split_delimited_items(raw: Any, *, max_items: int = 32) -> list[str]:
