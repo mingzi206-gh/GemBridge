@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 import fnmatch
@@ -71,16 +72,14 @@ class SkillEntry:
 
 def _parse_skill_frontmatter(text: str) -> tuple[dict[str, str], str]:
     """Parse minimal YAML frontmatter for SKILL.md and return (meta, body)."""
-    norm = text.replace("\r\n", "\n")
+    norm = text.lstrip("\ufeff").replace("\r\n", "\n")
     if not norm.startswith("---\n"):
         return {}, norm
-    end_idx = norm.find("\n---", 4)
-    if end_idx == -1:
+    m_end = re.search(r"\n---[ \t]*(?:\n|$)", norm[3:])
+    if not m_end:
         return {}, norm
-    block = norm[4:end_idx]
-    after = norm[end_idx + 4 :]
-    if after.startswith("\n"):
-        after = after[1:]
+    block = norm[4 : 3 + m_end.start()]
+    after = norm[3 + m_end.end() :]
 
     meta: dict[str, str] = {}
     lines = block.split("\n")
@@ -206,10 +205,10 @@ def _resolve_jail_base(ctx: GatewayContext, path: Path) -> Path | None:
     extra_roots = {k: v.resolve(strict=False) for k, v in ctx.runtime.get_extra_roots().items()}
     allow_broad = ctx.runtime.is_allow_broad_roots()
     resolved = path.resolve(strict=False)
-    if allow_broad and resolved.is_relative_to(ws_root) and not _has_link_between(ws_root, resolved):
+    if allow_broad and resolved.is_relative_to(ws_root) and not _has_link_between(ws_root, path):
         return ws_root
     for eroot in extra_roots.values():
-        if resolved.is_relative_to(eroot) and not _has_link_between(eroot, resolved):
+        if resolved.is_relative_to(eroot) and not _has_link_between(eroot, path):
             return eroot
     return None
 
@@ -239,10 +238,11 @@ def _compute_tier(
     if scope == "project":
         return 1
     low_path = disp_path.replace("\\", "/").lower()
+    norm_low_path = "/" + low_path.lstrip("/")
     is_installed = (
         low_name in installed_names
-        or "/builtin/skills/" in low_path
-        or "/plugins/" in low_path
+        or "/builtin/skills/" in norm_low_path
+        or "/plugins/" in norm_low_path
         or bool((meta.get("source") or "").strip())
         or bool((meta.get("repository") or "").strip())
     )
@@ -274,7 +274,7 @@ def _collect_dir_skills(
         return []
     resolved_dir = skills_dir.resolve(strict=False)
     jail = base_root.resolve(strict=False)
-    if not resolved_dir.is_relative_to(jail) or _has_link_between(jail, resolved_dir):
+    if not resolved_dir.is_relative_to(jail) or _has_link_between(jail, skills_dir):
         return []
     dir_fp = _stat_fp(resolved_dir)
     if dir_fp[1] == -1:
@@ -311,7 +311,7 @@ def _collect_dir_skills(
             if not os.path.lexists(skill_md) or _is_link_or_junction(skill_md):
                 continue
             resolved_md = skill_md.resolve(strict=False)
-            if not resolved_md.is_relative_to(jail) or _has_link_between(jail, resolved_md):
+            if not resolved_md.is_relative_to(jail) or _has_link_between(jail, skill_md):
                 continue
             rel_jail = resolved_md.relative_to(jail).as_posix()
             if _is_sensitive_path(ctx, resolved_md, rel_jail, base_root=jail):
@@ -358,7 +358,10 @@ def _build_skill_index(
     project_root: Path | None,
     base_root: Path,
 ) -> list[SkillEntry]:
-    home = Path.home().resolve(strict=False)
+    try:
+        home: Path | None = Path.home().resolve(strict=False)
+    except (RuntimeError, OSError):
+        home = None
     proj_key = cfg._canonical_key(project_root) if project_root is not None else ""
     cache_key = (
         proj_key,
@@ -372,24 +375,27 @@ def _build_skill_index(
 
     with ctx.skills_cache_lock:
         cached = ctx.skills_index_cache.get(cache_key)
-        if cached is not None:
-            saved_fp, saved_entries = cached
-            if saved_fp and all(_stat_fp(Path(p)) == (p, mt, sz) for p, mt, sz in saved_fp):
-                ctx.skills_index_cache.move_to_end(cache_key)
-                return list(saved_entries)
+    if cached is not None:
+        saved_fp, saved_entries = cached
+        if saved_fp and all(_stat_fp(Path(p)) == (p, mt, sz) for p, mt, sz in saved_fp):
+            with ctx.skills_cache_lock:
+                if cache_key in ctx.skills_index_cache:
+                    ctx.skills_index_cache.move_to_end(cache_key)
+            return list(saved_entries)
 
     fp_parts: list[tuple[str, int, int]] = []
     installed_names: set[str] = set()
 
     # Global lockfile (~/.agents/.skill-lock.json) if jail-reachable
-    global_lock = home / ".agents" / ".skill-lock.json"
-    if _resolve_jail_base(ctx, global_lock) is not None:
-        gl_fp = _stat_fp(global_lock)
-        fp_parts.append(gl_fp)
-        if gl_fp[1] != -1:
-            gl_data = _safe_read_json(global_lock)
-            if gl_data is not None:
-                installed_names.update(_extract_names_from_manifest(gl_data))
+    if home is not None:
+        global_lock = home / ".agents" / ".skill-lock.json"
+        if _resolve_jail_base(ctx, global_lock) is not None:
+            gl_fp = _stat_fp(global_lock)
+            fp_parts.append(gl_fp)
+            if gl_fp[1] != -1:
+                gl_data = _safe_read_json(global_lock)
+                if gl_data is not None:
+                    installed_names.update(_extract_names_from_manifest(gl_data))
 
     # Project lockfile (<project_root>/skills-lock.json)
     if project_root is not None:
@@ -417,6 +423,8 @@ def _build_skill_index(
             )
 
     for src_dir, rel_dir in GLOBAL_SKILL_DIRS:
+        if home is None:
+            continue
         g_dir = home / rel_dir
         g_jail = _resolve_jail_base(ctx, g_dir)
         if g_jail is None:
@@ -466,6 +474,7 @@ def collect_available_skills(
     total_count = len(entries)
     items: list[dict[str, str]] = []
     truncated = False
+    used_bytes = 2  # "[]"
     for entry in entries:
         if len(items) >= MAX_SKILLS_RETURNED:
             truncated = True
@@ -476,17 +485,18 @@ def collect_available_skills(
             "path": entry.path,
             "scope": entry.scope,
         }
-        cand = [*items, item]
-        encoded_len = len(json.dumps(cand, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        if encoded_len > MAX_SKILLS_PAYLOAD_BYTES:
+        item_bytes = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        sep_bytes = 1 if items else 0
+        if used_bytes + sep_bytes + item_bytes > MAX_SKILLS_PAYLOAD_BYTES:
             truncated = True
             break
+        used_bytes += sep_bytes + item_bytes
         items.append(item)
     return items, truncated, total_count
 
 
 def has_delivered_skills(ctx: GatewayContext, session_id: str, project_scope: str) -> bool:
-    sid = (session_id or "").strip()
+    sid = (session_id or "").strip()[:128]
     scope = (project_scope or "global").strip() or "global"
     if not sid:
         return False
@@ -499,18 +509,20 @@ def has_delivered_skills(ctx: GatewayContext, session_id: str, project_scope: st
 
 
 def mark_skills_delivered(ctx: GatewayContext, session_id: str, project_scope: str) -> None:
-    sid = (session_id or "").strip()
+    sid = (session_id or "").strip()[:128]
     scope = (project_scope or "global").strip() or "global"
     if not sid:
         return
     with ctx.skills_cache_lock:
         scopes = ctx.skills_session_cache.get(sid)
         if scopes is None:
-            scopes = set()
+            scopes = OrderedDict()
             ctx.skills_session_cache[sid] = scopes
         ctx.skills_session_cache.move_to_end(sid)
-        if len(scopes) < MAX_SCOPES_PER_SESSION:
-            scopes.add(scope)
+        scopes[scope] = True
+        scopes.move_to_end(scope)
+        while len(scopes) > MAX_SCOPES_PER_SESSION:
+            scopes.popitem(last=False)
         while len(ctx.skills_session_cache) > MAX_TRACKED_SESSIONS:
             ctx.skills_session_cache.popitem(last=False)
 

@@ -1560,17 +1560,11 @@ def init_context(
     init_auto_compact = raw_auto_compact not in ("0", "false", "off", "no")
     init_mcp_readonly_hints_all = _get_bool("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", False)
     init_auto_load_rules = cfg.normalize_auto_load_rules_mode(get_setting("TASK_GATEWAY_AUTO_LOAD_RULES", "auto"))
-    rules_max_file_bytes = _get_int(
-        "TASK_GATEWAY_RULES_MAX_FILE_BYTES",
-        cfg.DEFAULT_RULES_MAX_FILE_BYTES,
-        1024,
-        65536,
+    rules_max_file_bytes = cfg.clamp_rules_max_file_bytes(
+        get_setting("TASK_GATEWAY_RULES_MAX_FILE_BYTES", str(cfg.DEFAULT_RULES_MAX_FILE_BYTES))
     )
-    rules_max_call_bytes = _get_int(
-        "TASK_GATEWAY_RULES_MAX_CALL_BYTES",
-        cfg.DEFAULT_RULES_MAX_CALL_BYTES,
-        2048,
-        131072,
+    rules_max_call_bytes = cfg.clamp_rules_max_call_bytes(
+        get_setting("TASK_GATEWAY_RULES_MAX_CALL_BYTES", str(cfg.DEFAULT_RULES_MAX_CALL_BYTES))
     )
     priority_skills = cfg.parse_skill_pattern_list(get_setting("TASK_GATEWAY_PRIORITY_SKILLS", ""))
     deprioritized_skills = cfg.parse_skill_pattern_list(get_setting("TASK_GATEWAY_DEPRIORITIZED_SKILLS", ""))

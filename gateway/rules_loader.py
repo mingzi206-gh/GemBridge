@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import functools
 import hashlib
 import os
 from pathlib import Path
@@ -134,13 +135,13 @@ def _strip_quotes(s: str) -> str:
 
 def parse_rule_frontmatter(text: str) -> dict[str, Any]:
     """Minimal zero-dependency YAML frontmatter parser (first 4 KiB only)."""
-    head = text[:_FRONTMATTER_SCAN_BYTES].replace("\r\n", "\n")
+    head = text[:_FRONTMATTER_SCAN_BYTES].lstrip("\ufeff").replace("\r\n", "\n")
     if not head.startswith("---\n"):
         return {}
-    end_idx = head.find("\n---", 4)
-    if end_idx == -1:
+    m_end = re.search(r"\n---[ \t]*(?:\n|$)", head[3:])
+    if not m_end:
         return {}
-    block = head[4:end_idx]
+    block = head[4 : 3 + m_end.start()]
     out: dict[str, Any] = {}
     cur_list_key: str | None = None
     for raw_ln in block.split("\n"):
@@ -167,7 +168,7 @@ def parse_rule_frontmatter(text: str) -> dict[str, Any]:
             cur_list_key = key
         elif val_s.startswith("[") and val_s.endswith("]"):
             inner = val_s[1:-1].strip()
-            items = [_strip_quotes(p) for p in inner.split(",") if _strip_quotes(p)] if inner else []
+            items = [_strip_quotes(p) for p in _split_csv_globs(inner) if _strip_quotes(p)] if inner else []
             out[key] = items
         elif val_s.lower() == "true":
             out[key] = True
@@ -176,6 +177,47 @@ def parse_rule_frontmatter(text: str) -> dict[str, Any]:
         else:
             out[key] = _strip_quotes(val_s)
     return out
+
+
+def _split_csv_globs(s: str) -> list[str]:
+    """Split comma-separated globs while respecting {...} brace groups and quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    brace_depth = 0
+    quote_char: str | None = None
+    escaped = False
+    for ch in s:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and quote_char is not None:
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch in ("'", '"'):
+            if quote_char is None:
+                quote_char = ch
+            elif quote_char == ch:
+                quote_char = None
+            buf.append(ch)
+            continue
+        if quote_char is None:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+            elif ch == "," and brace_depth == 0:
+                item = "".join(buf).strip()
+                if item:
+                    parts.append(item)
+                buf.clear()
+                continue
+        buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
 
 def _expand_braces(pattern: str) -> list[str]:
@@ -193,11 +235,17 @@ def _expand_braces(pattern: str) -> list[str]:
     return out
 
 
+@functools.lru_cache(maxsize=512)
 def _glob_to_regex(pat: str) -> re.Pattern[str]:
     p = pat.strip().replace("\\", "/")
     if p.startswith("./"):
         p = p[2:]
     p = p.lstrip("/")
+    p = re.sub(r"(?:\*\*/)+", "**/", p)
+    if p.count("**") > 8:
+        # Cap excessive '**' segments to prevent catastrophic backtracking on untrusted rules.
+        parts_split = p.split("**")
+        p = "**".join(parts_split[:9]) + "".join(parts_split[9:]).replace("*", "")
     i = 0
     n = len(p)
     parts: list[str] = ["^"]
@@ -260,7 +308,7 @@ def _normalize_glob_list(raw: Any, *, split_commas: bool = False) -> tuple[str, 
     if not s:
         return ()
     if split_commas:
-        return tuple(p.strip() for p in s.split(",") if p.strip())
+        return tuple(_split_csv_globs(s))
     return (s,)
 
 
@@ -293,13 +341,27 @@ def _index_project_rules(
     if not existing_specs:
         return []
 
-    cache_key = cfg._canonical_key(project_root)
+    cache_key = (
+        cfg._canonical_key(base_root),
+        cfg._canonical_key(project_root),
+        tuple(sorted((k, cfg._canonical_key(v)) for k, v in ctx.runtime.get_extra_roots().items())),
+    )
     fp = tuple(fp_items)
     with ctx.rules_cache_lock:
         hit = ctx.rules_index_cache.get(cache_key)
-        if hit is not None and hit[0] == fp:
-            cached_rules = list(hit[1])
-            stale = False
+    if hit is not None and hit[0] == fp:
+        dir_fps, cached_rules = hit[1]
+        stale = False
+        for d_path_str, d_mtime in dir_fps:
+            try:
+                dst = os.stat(d_path_str, follow_symlinks=False)
+                if dst.st_mtime_ns != d_mtime:
+                    stale = True
+                    break
+            except OSError:
+                stale = True
+                break
+        if not stale:
             for r in cached_rules:
                 try:
                     rst = os.stat(r.path, follow_symlinks=False)
@@ -309,17 +371,22 @@ def _index_project_rules(
                 except OSError:
                     stale = True
                     break
-            if not stale:
-                ctx.rules_index_cache.move_to_end(cache_key)
-                return cached_rules
+        if not stale:
+            with ctx.rules_cache_lock:
+                if cache_key in ctx.rules_index_cache:
+                    ctx.rules_index_cache.move_to_end(cache_key)
+            return list(cached_rules)
 
     indexed: list[IndexedRule] = []
+    dir_fps_collected: list[tuple[str, int]] = []
     jail = base_root.resolve(strict=False)
     for rdir, src, exts in existing_specs:
         stack: list[Path] = [rdir]
         while stack and len(indexed) < MAX_INDEXED_RULES_PER_PROJECT:
             cur_d = stack.pop()
             try:
+                dst_cur = os.stat(cur_d, follow_symlinks=False)
+                dir_fps_collected.append((str(cur_d), dst_cur.st_mtime_ns))
                 with os.scandir(cur_d) as it:
                     entries = sorted(it, key=lambda e: e.name.lower())
             except OSError:
@@ -375,7 +442,7 @@ def _index_project_rules(
                     globs = _normalize_glob_list(fm.get("applyTo"), split_commas=True)
                     if not globs:
                         continue
-                    unconditional = any(g in ("**", "*") for g in globs)
+                    unconditional = any(g in ("**", "**/*") for g in globs) and not any(g.startswith("!") for g in globs)
                 rule_obj = IndexedRule(
                     path=cp,
                     canon_key=cfg._canonical_key(cp),
@@ -392,8 +459,11 @@ def _index_project_rules(
                     pass
                 indexed.append(rule_obj)
 
+    src_priority = {"claude_rules": 0, "gemini_rules": 1, "cursor_rules": 2, "github_instructions": 3}
+    indexed.sort(key=lambda r: (src_priority.get(r.source, 99), r.rel_to_project.lower()))
+
     with ctx.rules_cache_lock:
-        ctx.rules_index_cache[cache_key] = (fp, list(indexed))
+        ctx.rules_index_cache[cache_key] = (fp, (tuple(dir_fps_collected), list(indexed)))
         ctx.rules_index_cache.move_to_end(cache_key)
         while len(ctx.rules_index_cache) > MAX_INDEXED_PROJECTS:
             ctx.rules_index_cache.popitem(last=False)
@@ -454,7 +524,10 @@ def mark_session_rule_loaded(
 
 def _find_global_memory_candidate(ctx: GatewayContext) -> tuple[Path, str, str] | None:
     """Find first jail-reachable global memory file in precedence order."""
-    home = Path.home().resolve(strict=False)
+    try:
+        home = Path.home().resolve(strict=False)
+    except (RuntimeError, OSError):
+        return None
     ws_root = ctx.get_workspace_root().resolve(strict=False)
     extra_roots = {k: v.resolve(strict=False) for k, v in ctx.runtime.get_extra_roots().items()}
     allow_broad = ctx.runtime.is_allow_broad_roots()
@@ -466,11 +539,11 @@ def _find_global_memory_candidate(ctx: GatewayContext) -> tuple[Path, str, str] 
                 continue
             resolved = cand.resolve(strict=False)
             matched_base: Path | None = None
-            if allow_broad and resolved.is_relative_to(ws_root) and not _has_link_between(ws_root, resolved):
+            if allow_broad and resolved.is_relative_to(ws_root) and not _has_link_between(ws_root, cand):
                 matched_base = ws_root
             else:
                 for eroot in extra_roots.values():
-                    if resolved.is_relative_to(eroot) and not _has_link_between(eroot, resolved):
+                    if resolved.is_relative_to(eroot) and not _has_link_between(eroot, cand):
                         matched_base = eroot
                         break
             if matched_base is None:
@@ -542,32 +615,20 @@ def collect_applicable_rules(
         seen_cand.add(ck)
         candidates.append((ck, p, disp, scope, src))
 
-    # 1. Global memory file (at most once per session, strictly jailed)
-    global_already = False
-    if sid:
-        with ctx.rules_cache_lock:
-            s_ent = ctx.rules_session_cache.get(sid)
-            if s_ent and s_ent.get("global_key"):
-                global_already = True
-    if not global_already:
-        g_hit = _find_global_memory_candidate(ctx)
-        if g_hit is not None:
-            g_path, g_key, g_disp = g_hit
-            _add_cand(g_key, g_path, g_disp, "global", "global")
+    # 1. Global memory file (ETag-deduplicated per session, strictly jailed)
+    g_hit = _find_global_memory_candidate(ctx)
+    if g_hit is not None:
+        g_path, g_key, g_disp = g_hit
+        _add_cand(g_key, g_path, g_disp, "global", "global")
 
     # 2 & 3. Ancestor memory files + path-scoped rules per target
     ws_root = ctx.get_workspace_root().resolve(strict=False)
-    extra_roots = {k: v.resolve(strict=False) for k, v in ctx.runtime.get_extra_roots().items()}
 
     for tp in target_paths:
         resolved_tp = tp.resolve(strict=False)
-        base_root = ws_root
-        for eroot in extra_roots.values():
-            if resolved_tp.is_relative_to(eroot):
-                base_root = eroot
-                break
         disp_tp = _format_display_rel(ctx, resolved_tp)
         p_res = resolve_project_root_and_scope(ctx, [disp_tp])
+        base_root = p_res.base_root.resolve(strict=False) if p_res.base_root is not None else ws_root
         proj_root = p_res.project_root.resolve(strict=False) if p_res.project_root is not None else None
         scope_label = p_res.scope or "workspace"
 
@@ -578,10 +639,8 @@ def collect_applicable_rules(
             rel_parts = resolved_tp.parent.relative_to(walk_start).parts
             cur = walk_start
             dirs_to_check: list[Path] = [cur]
-            in_vendored = False
             for part in rel_parts:
                 if part.lower() in VENDORED_SKIP_DIRS:
-                    in_vendored = True
                     break
                 cur = cur / part
                 dirs_to_check.append(cur)
@@ -593,7 +652,6 @@ def collect_applicable_rules(
                     ck = cfg._canonical_key(picked)
                     d_scope = "workspace" if d == base_root and proj_root != base_root else scope_label
                     _add_cand(ck, picked, _format_display_rel(ctx, picked), d_scope, "ancestor")
-            _ = in_vendored
 
         # Path-scoped rules
         if proj_root is not None and resolved_tp.is_relative_to(proj_root):
@@ -632,8 +690,9 @@ def collect_applicable_rules(
             truncated = True
         if truncated and not body.endswith("[truncated]"):
             marker = "\n... [truncated]"
-            if len(body) + len(marker) <= max_file_bytes:
-                body = body.rstrip() + marker
+            marker_bytes = len(marker.encode("utf-8"))
+            if max_file_bytes > marker_bytes:
+                body = _trim_safe(body, max_file_bytes - marker_bytes).rstrip() + marker
 
         body_bytes = len(body.encode("utf-8"))
         if used_bytes + body_bytes > max_call_bytes:

@@ -982,11 +982,12 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
                     ),
                 )
 
+        inc_rules_sb = body.get("include_rules") if isinstance(body.get("include_rules"), bool) else None
         read_targets_sb: list[Path] = []
         for item in raw_results:
             if isinstance(item, dict) and "_resolved_path" in item:
                 rp_obj = item.pop("_resolved_path", None)
-                if isinstance(rp_obj, Path) and not item.get("unchanged"):
+                if isinstance(rp_obj, Path) and (not item.get("unchanged") or inc_rules_sb is True):
                     read_targets_sb.append(rp_obj)
 
         raw_sizes = [len(json.dumps(item, ensure_ascii=False)) for item in raw_results]
@@ -1027,14 +1028,16 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
                 "One or more batch queries were truncated or timed out; "
                 "narrow paths or inspect per-query warnings for full coverage."
             )
-        inc_rules_sb = body.get("include_rules") if isinstance(body.get("include_rules"), bool) else None
         if read_targets_sb and rules_loader.should_auto_load_rules(ctx, request, inc_rules_sb):
-            sid_sb = (request.headers.get("mcp-session-id") or "").strip()
-            mem_files_sb = await asyncio.to_thread(
-                rules_loader.collect_applicable_rules, ctx, read_targets_sb, session_id=sid_sb
-            )
-            if mem_files_sb:
-                resp_batch["applicable_memory_files"] = mem_files_sb
+            try:
+                sid_sb = (request.headers.get("mcp-session-id") or "").strip()
+                mem_files_sb = await asyncio.to_thread(
+                    rules_loader.collect_applicable_rules, ctx, read_targets_sb, session_id=sid_sb
+                )
+                if mem_files_sb:
+                    resp_batch["applicable_memory_files"] = mem_files_sb
+            except Exception as exc:
+                ctx.logger.debug("rules_loader failed in files_search_batch: %s", exc)
         return JSONResponse(resp_batch)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
@@ -1328,7 +1331,13 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                     results[idx] = {"ok": False, "path": raw_p, "error": ctx.redact(str(exc))}
                 except Exception as exc:
                     results[idx] = {"ok": False, "path": raw_p, "error": ctx.redact(str(exc))}
-            read_resolved_paths = [p["resolved"] for p in plans if isinstance(p.get("resolved"), Path)]
+            read_resolved_paths = [
+                p["resolved"]
+                for p in plans
+                if isinstance(p.get("resolved"), Path)
+                and isinstance(results[p["idx"]], dict)
+                and results[p["idx"]].get("ok") is True
+            ]
             return [r for r in results if r is not None], budget_exhausted, read_resolved_paths
 
         results, budget_exhausted, read_resolved_paths = await asyncio.to_thread(_process_batch)
@@ -1342,19 +1351,26 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
             )
         inc_rules_rb = body.get("include_rules") if isinstance(body.get("include_rules"), bool) else None
         if read_resolved_paths and rules_loader.should_auto_load_rules(ctx, request, inc_rules_rb):
-            sid_rb = (request.headers.get("mcp-session-id") or "").strip()
-            mem_files_rb = await asyncio.to_thread(
-                rules_loader.collect_applicable_rules, ctx, read_resolved_paths, session_id=sid_rb
-            )
-            if mem_files_rb:
-                resp_batch_read["applicable_memory_files"] = mem_files_rb
+            try:
+                sid_rb = (request.headers.get("mcp-session-id") or "").strip()
+                mem_files_rb = await asyncio.to_thread(
+                    rules_loader.collect_applicable_rules, ctx, read_resolved_paths, session_id=sid_rb
+                )
+                if mem_files_rb:
+                    resp_batch_read["applicable_memory_files"] = mem_files_rb
+            except Exception as exc:
+                ctx.logger.debug("rules_loader failed in files_read_batch: %s", exc)
         try:
-            raw_paths_rb = [str(it.get("path") or "").strip() for it in items if isinstance(it, dict) and str(it.get("path") or "").strip()]
+            ok_paths_rb = [
+                str(r.get("path") or "").strip()
+                for r in results
+                if isinstance(r, dict) and r.get("ok") is True and str(r.get("path") or "").strip()
+            ]
             sk_rb = await asyncio.to_thread(
                 skills_loader.maybe_attach_skills,
                 ctx,
                 request,
-                target_paths=raw_paths_rb or None,
+                target_paths=ok_paths_rb or None,
                 explicit=False,
             )
             if isinstance(sk_rb, tuple):
@@ -1407,18 +1423,22 @@ async def handle_files_read(ctx: GatewayContext, request: Request) -> JSONRespon
             and (not is_unchanged or inc_rules_r is True)
             and rules_loader.should_auto_load_rules(ctx, request, inc_rules_r)
         ):
-            sid_r = (request.headers.get("mcp-session-id") or "").strip()
-            mem_files_r = await asyncio.to_thread(
-                rules_loader.collect_applicable_rules, ctx, [resolved_read], session_id=sid_r
-            )
-            if mem_files_r:
-                resp_payload["applicable_memory_files"] = mem_files_r
+            try:
+                sid_r = (request.headers.get("mcp-session-id") or "").strip()
+                mem_files_r = await asyncio.to_thread(
+                    rules_loader.collect_applicable_rules, ctx, [resolved_read], session_id=sid_r
+                )
+                if mem_files_r:
+                    resp_payload["applicable_memory_files"] = mem_files_r
+            except Exception as exc:
+                ctx.logger.debug("rules_loader failed in files_read: %s", exc)
         try:
+            disp_read_path = str(resp_payload.get("path") or "").strip()
             sk_r = await asyncio.to_thread(
                 skills_loader.maybe_attach_skills,
                 ctx,
                 request,
-                target_paths=[raw_path] if raw_path else None,
+                target_paths=[disp_read_path] if disp_read_path else None,
                 explicit=False,
             )
             if isinstance(sk_r, tuple):
@@ -1910,7 +1930,15 @@ async def handle_files_move(ctx: GatewayContext, request: Request) -> JSONRespon
                         or (len(src_res.parts) == 2 and src_res.parts[1].lower() in ("users", "home"))
                     ):
                         return None, 403, f"Refusing to move protected system or home directory: {src_rel}", {}
-                    _validate_recursive_delete_subtree(ctx, src_res, src_base_root)
+                    _validate_recursive_delete_subtree(ctx, src_res, src_base_root, effective_profile=eff_profile)
+                    if eff_profile != "power":
+                        for walk_root, walk_dirs, walk_files in os.walk(src_res, followlinks=False):
+                            rel_dir = Path(walk_root).relative_to(src_res)
+                            for entry_name in (*walk_dirs, *walk_files):
+                                mapped_dst = dst_res / rel_dir / entry_name
+                                _validate_write_target_policy(
+                                    ctx, dst_base_root, mapped_dst, effective_profile=eff_profile
+                                )
                 if dst_res.exists():
                     if dst_res.is_dir():
                         return None, 409, "Cannot overwrite an existing directory", {}

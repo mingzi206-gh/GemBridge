@@ -1287,7 +1287,8 @@ def _build_git_argv(
                     )
 
     elif subcmd in ("mv", "rm"):
-        for p_arg in (*non_flag_args, *post_dashdash_args):
+        all_args = [*non_flag_args, *post_dashdash_args]
+        for p_arg in all_args:
             _validate_git_path_arg(
                 ctx,
                 p_arg,
@@ -1297,13 +1298,39 @@ def _build_git_argv(
                 base_root=active_root,
                 effective_profile=effective_profile,
             )
+            if effective_profile != "power":
+                src_dir = effective_cwd / p_arg
+                if src_dir.is_dir():
+                    for walk_root, walk_dirs, walk_files in os.walk(src_dir, followlinks=False):
+                        rel_dir = Path(walk_root).relative_to(src_dir)
+                        for entry_name in (*walk_dirs, *walk_files):
+                            rel_str = (Path(p_arg) / rel_dir / entry_name).as_posix()
+                            if is_protected_rule_dir_path(rel_str):
+                                raise GatewayPermissionError(
+                                    f"git {subcmd} on '{p_arg}' touches write-protected rule/skill path '{rel_str}' in {effective_profile} mode",
+                                    hint="Switch to power mode to modify rule or skill directories.",
+                                )
+        if subcmd == "mv" and effective_profile != "power" and len(all_args) >= 2:
+            dst_arg = all_args[-1]
+            for src_arg in all_args[:-1]:
+                src_dir = effective_cwd / src_arg
+                if src_dir.is_dir():
+                    for walk_root, walk_dirs, walk_files in os.walk(src_dir, followlinks=False):
+                        rel_dir = Path(walk_root).relative_to(src_dir)
+                        for entry_name in (*walk_dirs, *walk_files):
+                            mapped_rel = (Path(dst_arg) / rel_dir / entry_name).as_posix()
+                            if is_protected_rule_dir_path(mapped_rel):
+                                raise GatewayPermissionError(
+                                    f"git mv to '{dst_arg}' would create write-protected rule/skill path '{mapped_rel}' in {effective_profile} mode",
+                                    hint="Switch to power mode to modify rule or skill directories.",
+                                )
 
     elif subcmd in ("checkout", "restore"):
         protected_names = _effective_write_protected_root_files(ctx, effective_profile=effective_profile)
         root_protected_present = (
             not active_prefix
             and effective_cwd == active_root
-            and any((active_root / nm).exists() for nm in ("AGENTS.md", "ACTIVE_SESSIONS.md", "CLAUDE.md") if nm.lower() in protected_names)
+            and any((active_root / nm).exists() for nm in ("AGENTS.md", "ACTIVE_SESSIONS.md", "CLAUDE.md", "GEMINI.md") if nm.lower() in protected_names)
         )
         for p_arg in post_dashdash_args:
             if p_arg in (".", "./") and root_protected_present:
@@ -1320,6 +1347,18 @@ def _build_git_argv(
                 base_root=active_root,
                 effective_profile=effective_profile,
             )
+            if effective_profile != "power":
+                tgt_dir = effective_cwd / p_arg
+                if tgt_dir.is_dir():
+                    for walk_root, walk_dirs, walk_files in os.walk(tgt_dir, followlinks=False):
+                        rel_dir = Path(walk_root).relative_to(tgt_dir)
+                        for entry_name in (*walk_dirs, *walk_files):
+                            rel_str = (Path(p_arg) / rel_dir / entry_name).as_posix()
+                            if is_protected_rule_dir_path(rel_str):
+                                raise GatewayPermissionError(
+                                    f"git {subcmd} on '{p_arg}' touches write-protected rule/skill path '{rel_str}' in {effective_profile} mode",
+                                    hint="Switch to power mode to modify rule or skill directories.",
+                                )
         for p_arg in non_flag_args:
             if p_arg in (".", "./") and root_protected_present:
                 raise GatewayPermissionError(
@@ -1330,6 +1369,7 @@ def _build_git_argv(
                 p_arg.lower() in protected_names
                 or p_arg.startswith(("/", "\\"))
                 or ".." in p_arg.replace("\\", "/").split("/")
+                or is_protected_rule_dir_path(p_arg)
                 or (effective_cwd / p_arg).exists()
             ):
                 _validate_git_path_arg(

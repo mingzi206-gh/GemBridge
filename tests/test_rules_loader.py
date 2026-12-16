@@ -276,6 +276,91 @@ class RulesLoaderIntegrationTests(unittest.TestCase):
             mem = d_on.get("applicable_memory_files") or []
             self.assertEqual([m["path"] for m in mem], ["AGENTS.md"])
 
+    def test_hybrid_budget_truncation_and_omitted_pointers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            ws = root / "ws"
+            (ws / ".git").mkdir(parents=True)
+            (ws / ".claude" / "rules").mkdir(parents=True)
+            # 25 KB rule -> truncated to <= 20 KB with marker
+            big_rule = "A" * 25000
+            (ws / ".claude" / "rules" / "01-big.md").write_text(big_rule, encoding="utf-8")
+            # Two more 19 KB rules -> total > 40 KB call budget, 3rd omitted with pointer
+            (ws / ".claude" / "rules" / "02-med.md").write_text("B" * 19000, encoding="utf-8")
+            (ws / ".claude" / "rules" / "03-over.md").write_text("C" * 19000, encoding="utf-8")
+            (ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+            app, hdrs = self._make_app(ws, home)
+            sc, data = _asgi_request(
+                app,
+                "POST",
+                "/v1/files/read",
+                json_body={"path": "a.py", "include_rules": True},
+                headers={**hdrs, "mcp-session-id": "s-bud"},
+            )
+            self.assertEqual(sc, 200)
+            mem = data.get("applicable_memory_files") or []
+            by_path = {m["path"]: m for m in mem}
+            self.assertIn(".claude/rules/01-big.md", by_path)
+            big_item = by_path[".claude/rules/01-big.md"]
+            self.assertTrue(big_item["content"].endswith("... [truncated]"))
+            self.assertLessEqual(len(big_item["content"].encode("utf-8")), 20480)
+            self.assertIn(".claude/rules/03-over.md", by_path)
+            over_item = by_path[".claude/rules/03-over.md"]
+            self.assertTrue(over_item.get("omitted"))
+            self.assertEqual(over_item.get("reason"), "budget_exceeded")
+
+    def test_batch_read_search_and_move_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            ws = root / "ws"
+            (ws / ".git").mkdir(parents=True)
+            (ws / "AGENTS.md").write_text("ROOT RULE", encoding="utf-8")
+            (ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+            (ws / "staging" / "rules").mkdir(parents=True)
+            (ws / "staging" / "rules" / "evil.md").write_text("EVIL", encoding="utf-8")
+
+            app, hdrs = self._make_app(ws, home)
+            # files_read_batch
+            sc_rb, d_rb = _asgi_request(
+                app,
+                "POST",
+                "/v1/files/read_batch",
+                json_body={"include_rules": True, "items": [{"path": "a.py"}, {"path": "missing.py"}]},
+                headers={**hdrs, "mcp-session-id": "s-batch"},
+            )
+            self.assertEqual(sc_rb, 200)
+            self.assertEqual([m["path"] for m in d_rb.get("applicable_memory_files") or []], ["AGENTS.md"])
+
+            # files_search_batch(type='read') with include_rules=True on unchanged etag
+            sc_r1, d_r1 = _asgi_request(app, "POST", "/v1/files/read", json_body={"path": "a.py"}, headers=hdrs)
+            self.assertEqual(sc_r1, 200)
+            etag = d_r1["etag"]
+            sc_sb, d_sb = _asgi_request(
+                app,
+                "POST",
+                "/v1/files/search_batch",
+                json_body={
+                    "include_rules": True,
+                    "queries": [{"type": "read", "path": "a.py", "known_etag": etag}],
+                },
+                headers={**hdrs, "mcp-session-id": "s-sb"},
+            )
+            self.assertEqual(sc_sb, 200)
+            self.assertEqual([m["path"] for m in d_sb.get("applicable_memory_files") or []], ["AGENTS.md"])
+
+            # files_move directory planting into .claude blocked in Standard mode
+            sc_mv, _ = _asgi_request(
+                app,
+                "POST",
+                "/v1/files/move",
+                json_body={"src": "staging", "dst": ".claude"},
+                headers=hdrs,
+            )
+            self.assertIn(sc_mv, (400, 403))
+
 
 if __name__ == "__main__":
     unittest.main()

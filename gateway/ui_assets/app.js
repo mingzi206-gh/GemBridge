@@ -4623,10 +4623,11 @@ document.addEventListener("change", async (ev) => {
     try {
       const mode = String(ev.target.value || "auto").toLowerCase();
       await apiPost("/_local/api/config", { auto_load_rules: mode });
-      showToast(I18N[curLang].toastAutoRulesSaved);
-      refresh(false);
+      showToast(t("toastAutoRulesSaved"));
     } catch (e) {
-      showToast(String(e && e.message ? e.message : e), true);
+      showToast(t("toastErr", { msg: e && e.message ? e.message : String(e) }));
+    } finally {
+      await refresh(false);
     }
     return;
   }

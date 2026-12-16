@@ -361,23 +361,25 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
 
                     data = await asyncio.wait_for(asyncio.to_thread(_collect_memory_sec), timeout=2.5)
                 elif sec_name == "docs":
-                    data = await asyncio.wait_for(
-                        asyncio.to_thread(collect_entry_docs_excerpt, ctx, entry_docs, 2500),
-                        timeout=2.5,
-                    )
                     sid_spec = (request.headers.get("mcp-session-id") or "").strip()
-                    if sid_spec and isinstance(data, dict):
-                        for f_item in data.get("files") or ():
-                            if isinstance(f_item, dict) and not f_item.get("truncated") and f_item.get("etag"):
-                                try:
-                                    f_res, _, _, _ = resolve_workspace_path_with_root(
-                                        ctx, str(f_item.get("path") or ""), must_exist=True
-                                    )
-                                    rules_loader.mark_session_rule_loaded(
-                                        ctx, sid_spec, cfg._canonical_key(f_res), str(f_item["etag"])
-                                    )
-                                except Exception:
-                                    pass
+
+                    def _collect_docs_and_handoff() -> dict[str, Any]:
+                        res = collect_entry_docs_excerpt(ctx, entry_docs, 2500)
+                        if sid_spec and isinstance(res, dict):
+                            for f_item in res.get("files") or ():
+                                if isinstance(f_item, dict) and not f_item.get("truncated") and f_item.get("etag"):
+                                    try:
+                                        f_res, _, _, _ = resolve_workspace_path_with_root(
+                                            ctx, str(f_item.get("path") or ""), must_exist=True
+                                        )
+                                        rules_loader.mark_session_rule_loaded(
+                                            ctx, sid_spec, cfg._canonical_key(f_res), str(f_item["etag"])
+                                        )
+                                    except Exception:
+                                        pass
+                        return res
+
+                    data = await asyncio.wait_for(asyncio.to_thread(_collect_docs_and_handoff), timeout=2.5)
                 elif sec_name == "skills":
                     data = await asyncio.wait_for(
                         asyncio.to_thread(

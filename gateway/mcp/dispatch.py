@@ -269,28 +269,8 @@ def _should_emit_native_structured_content(
     if proto_ver in _LEGACY_STRUCTURED_CONTENT_VERSIONS:
         return False
 
-    req_state = getattr(request, "state", None)
-    caller = getattr(req_state, "caller_identity", None) if req_state is not None else None
-    if caller is not None:
-        if _is_web_ai_host(str(getattr(caller, "redirect_host", "") or "")):
-            return False
-        if _is_web_ai_name(str(getattr(caller, "client_name", "") or "")):
-            return False
-    if req_state is not None:
-        for attr in ("mcp_session_client_info_name", "mcp_session_client_name"):
-            if _is_web_ai_name(str(getattr(req_state, attr, "") or "")):
-                return False
-    hdrs = getattr(request, "headers", None)
-    if hdrs is not None:
-        for hdr_name in ("origin", "referer"):
-            raw_hdr = (hdrs.get(hdr_name) or "").strip()
-            if raw_hdr:
-                try:
-                    host = (urlparse(raw_hdr).hostname or "").strip().lower().rstrip(".")
-                except Exception:
-                    host = ""
-                if _is_web_ai_host(host):
-                    return False
+    if _is_web_ai_request(request):
+        return False
     return True
 
 
