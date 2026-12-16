@@ -1647,7 +1647,7 @@ function renderWorkspace(d) {
   }
 
   // Context, Rules & Virtual Skills
-  const autoCtxMode = String(d.auto_load_context || "auto").toLowerCase();
+  const autoCtxMode = String(d.auto_load_context || "off").toLowerCase();
   const autoCtxSel = document.getElementById("ws-auto-ctx-select");
   if (autoCtxSel && !autoCtxSel.disabled && autoCtxSel.value !== autoCtxMode) {
     autoCtxSel.value = autoCtxMode;

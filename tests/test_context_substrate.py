@@ -699,7 +699,7 @@ class TestContextSubstrateIntegration(unittest.TestCase):
                 # 1. Overview exposes new fields
                 sc_ov, d_ov = _run_req(app, "GET", "/_local/api/overview")
                 self.assertEqual(sc_ov, 200)
-                self.assertEqual(d_ov["auto_load_context"], "auto")
+                self.assertEqual(d_ov["auto_load_context"], "off")
                 self.assertFalse(d_ov["workspace_context_trusted"])
                 self.assertEqual(d_ov["skill_roots"], [])
                 self.assertIsInstance(d_ov["workstation_skill_presets"], list)

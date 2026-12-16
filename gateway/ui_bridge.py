@@ -1017,7 +1017,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "disabled_toolsets": list(eff_disabled_toolsets),
         "auto_compact_large_outputs": eff_auto_compact,
         "mcp_readonly_hints_all": bool(snap.get("mcp_readonly_hints_all", False)),
-        "auto_load_context": str(snap.get("auto_load_context") or "auto"),
+        "auto_load_context": str(snap.get("auto_load_context") or "off"),
         "trusted_rule_roots": list(snap.get("trusted_rule_roots") or ()),
         "workspace_context_trusted": bool(
             ctx.context_engine.is_project_trusted(ctx, None, snap["workspace_root"])

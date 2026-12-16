@@ -667,10 +667,10 @@ _WORKSTATION_SKILL_PRESET_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
 
 
 def normalize_auto_load_context_mode(raw: Any, *, strict: bool = False) -> str:
-    """Normalize TASK_GATEWAY_AUTO_LOAD_CONTEXT to `'auto'`, `'on'`, or `'off'`."""
+    """Normalize TASK_GATEWAY_AUTO_LOAD_CONTEXT to `'auto'`, `'on'`, or `'off'` (default `'off'`)."""
     val = str(raw if raw is not None else "").strip().lower()
     if not val:
-        return "auto"
+        return "off"
     if val in ("1", "true", "yes", "on", "always"):
         return "on"
     if val in ("0", "false", "no", "off", "never"):
@@ -679,7 +679,7 @@ def normalize_auto_load_context_mode(raw: Any, *, strict: bool = False) -> str:
         return "auto"
     if strict:
         raise ValueError(f"Invalid auto_load_context mode: {raw!r}; expected 'auto', 'on', or 'off'")
-    return "auto"
+    return "off"
 
 
 def normalize_web_context_dedup_ttl_sec(raw: Any, *, strict: bool = False) -> int:
