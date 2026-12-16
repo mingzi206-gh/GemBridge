@@ -1580,6 +1580,9 @@ def init_context(
     init_auto_load_context = cfg.normalize_auto_load_context_mode(
         get_setting("TASK_GATEWAY_AUTO_LOAD_CONTEXT", "auto")
     )
+    init_web_context_dedup_ttl_sec = cfg.normalize_web_context_dedup_ttl_sec(
+        get_setting("TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC", "")
+    )
     init_trusted_rule_roots = cfg.normalize_trusted_rule_roots(
         get_setting("TASK_GATEWAY_TRUSTED_RULE_ROOTS", "")
     )
@@ -1753,6 +1756,8 @@ def init_context(
 
     from . import context_substrate
 
-    ctx.context_engine = context_substrate.ContextSubstrate()
+    ctx.context_engine = context_substrate.ContextSubstrate(
+        web_dedup_ttl_sec=init_web_context_dedup_ttl_sec,
+    )
     jobs_store._init_jobs_db(ctx)
     return ctx

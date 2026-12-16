@@ -173,6 +173,7 @@ ENV_UPSERT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "TASK_GATEWAY_AUTO_COMPACT",
         "TASK_GATEWAY_MCP_READONLY_HINTS_ALL",
         "TASK_GATEWAY_AUTO_LOAD_CONTEXT",
+        "TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC",
         "TASK_GATEWAY_TRUSTED_RULE_ROOTS",
         "TASK_GATEWAY_SKILL_ROOTS",
         "TASK_GATEWAY_VISION_PROVIDER",
@@ -649,6 +650,8 @@ def get_mcp_readonly_hints_all(env_map: dict[str, str] | None = None, *, home: P
 
 
 AUTO_LOAD_CONTEXT_MODES: frozenset[str] = frozenset({"auto", "on", "off"})
+DEFAULT_WEB_CONTEXT_DEDUP_TTL_SEC = 600
+MAX_WEB_CONTEXT_DEDUP_TTL_SEC = 86400
 
 WORKSTATION_SKILL_PRESETS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("agents", "~/.agents/skills", (".agents", "skills")),
@@ -677,6 +680,28 @@ def normalize_auto_load_context_mode(raw: Any, *, strict: bool = False) -> str:
     if strict:
         raise ValueError(f"Invalid auto_load_context mode: {raw!r}; expected 'auto', 'on', or 'off'")
     return "auto"
+
+
+def normalize_web_context_dedup_ttl_sec(raw: Any, *, strict: bool = False) -> int:
+    """Normalize TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC to an integer in [0, 86400] (0 disables)."""
+    if raw is None:
+        return DEFAULT_WEB_CONTEXT_DEDUP_TTL_SEC
+    s = str(raw).strip()
+    if not s:
+        return DEFAULT_WEB_CONTEXT_DEDUP_TTL_SEC
+    try:
+        val = int(s)
+    except (TypeError, ValueError) as exc:
+        if strict:
+            raise ValueError(
+                f"Invalid web_context_dedup_ttl_sec: {raw!r}; expected integer 0..{MAX_WEB_CONTEXT_DEDUP_TTL_SEC}"
+            ) from exc
+        return DEFAULT_WEB_CONTEXT_DEDUP_TTL_SEC
+    if val < 0:
+        if strict:
+            raise ValueError(f"web_context_dedup_ttl_sec must be >= 0 (got {val})")
+        return 0
+    return min(val, MAX_WEB_CONTEXT_DEDUP_TTL_SEC)
 
 
 def _split_delimited_items(raw: Any, *, max_items: int = 32) -> list[str]:
