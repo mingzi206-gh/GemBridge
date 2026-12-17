@@ -121,7 +121,7 @@ Client-side auto-approval: Claude Code `permissions.allow: ["mcp__gembridge__*"]
 
 - **Gemini Web disconnecting mid-chat:** After context compaction, sending plain text turns without `@Gembridge` can cause Gemini Web to drop the connector for the rest of that chat (re-mentioning `@Gembridge` won't reconnect it).
   Start a new chat with `@Gembridge` to reconnect immediately, and avoid back-to-back plain text turns right after compaction.
-- **Auto-loaded context deduplication on Web AI (#51):** When opt-in auto-load is enabled, Web AI clients don't send a chat ID, so opening a second chat on the same repo—or compacting mid-chat—within the 10-minute TTL window skips automatic rule re-injection.
+- **Auto-loaded context deduplication on Web AI:** When opt-in auto-load is enabled, Web AI clients don't send a chat ID, so opening a second chat on the same repo—or compacting mid-chat—within the 10-minute TTL window skips automatic rule re-injection.
   Force fresh delivery anytime via `workspace_spec(include=["docs", "skills"])`, `include_rules=true`, or lower/disable `TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC`.
 
 ## Diagnostics & License
