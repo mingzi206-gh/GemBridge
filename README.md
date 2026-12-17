@@ -117,6 +117,16 @@ Client-side auto-approval: Claude Code `permissions.allow: ["mcp__gembridge__*"]
 - [`docs/custom-reverse-proxy.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/custom-reverse-proxy.md): Hardened Caddy, Nginx, and frp templates for custom domains (`--public-url`).
 - [`docs/tailscale-only.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/tailscale-only.md): Private tailnet-only access via `tailscale serve` and headless Linux `/ui` options.
 
+## Gemini Web disconnecting mid-chat
+
+In long **Gemini Web** conversations, Gemini periodically compacts earlier chat history to stay within its context window. If you send one or more plain text messages without `@Gembridge` (or without tool calls) after compaction, Gemini Web may drop the GemBridge connector from that chat. Once that happens, typing `@Gembridge` again in the same thread will not reconnect it—Gemini Web stops sending requests to your local GemBridge server entirely, even though GemBridge and your tunnel are still running normally.
+
+**Workarounds:**
+
+- **Start a new chat** and mention `@Gembridge` to reconnect immediately (paste the relevant file path or a brief summary if you are continuing a task).
+- **Keep `@Gembridge` active after compaction:** Avoid back-to-back plain text turns without `@Gembridge` in a compacted chat if you still plan to run workspace actions.
+- **Keep long workflows scoped:** Split large multi-step sessions into focused chats so you hit context compaction less often.
+
 ## Diagnostics & License
 
 Run `gembridge doctor` (or `gembridge doctor --live`) to verify local health, file ACLs, workspace guardrails, and tunnel status. Licensed under [MIT](https://github.com/mingzi206-gh/GemBridge/blob/main/LICENSE).
