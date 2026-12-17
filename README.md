@@ -117,15 +117,12 @@ Client-side auto-approval: Claude Code `permissions.allow: ["mcp__gembridge__*"]
 - [`docs/custom-reverse-proxy.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/custom-reverse-proxy.md): Hardened Caddy, Nginx, and frp templates for custom domains (`--public-url`).
 - [`docs/tailscale-only.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/tailscale-only.md): Private tailnet-only access via `tailscale serve` and headless Linux `/ui` options.
 
-## Gemini Web disconnecting mid-chat
+## Known Limitations
 
-In long **Gemini Web** conversations, Gemini periodically compacts earlier chat history to stay within its context window. If you send one or more plain text messages without `@Gembridge` (or without tool calls) after compaction, Gemini Web may drop the GemBridge connector from that chat. Once that happens, typing `@Gembridge` again in the same thread will not reconnect it—Gemini Web stops sending requests to your local GemBridge server entirely, even though GemBridge and your tunnel are still running normally.
-
-**Workarounds:**
-
-- **Start a new chat** and mention `@Gembridge` to reconnect immediately (paste the relevant file path or a brief summary if you are continuing a task).
-- **Keep `@Gembridge` active after compaction:** Avoid back-to-back plain text turns without `@Gembridge` in a compacted chat if you still plan to run workspace actions.
-- **Keep long workflows scoped:** Split large multi-step sessions into focused chats so you hit context compaction less often.
+- **Gemini Web disconnecting mid-chat:** After context compaction, sending plain text turns without `@Gembridge` can cause Gemini Web to drop the connector for the rest of that chat (re-mentioning `@Gembridge` won't reconnect it).
+  Start a new chat with `@Gembridge` to reconnect immediately, and avoid back-to-back plain text turns right after compaction.
+- **Auto-loaded context deduplication on Web AI (#51):** When opt-in auto-load is enabled, Web AI clients don't send a chat ID, so opening a second chat on the same repo—or compacting mid-chat—within the 10-minute TTL window skips automatic rule re-injection.
+  Force fresh delivery anytime via `workspace_spec(include=["docs", "skills"])`, `include_rules=true`, or lower/disable `TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC`.
 
 ## Diagnostics & License
 
