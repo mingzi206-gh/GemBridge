@@ -941,6 +941,8 @@ class ContextSubstrate:
         include_rules: bool | None = None,
     ) -> tuple[bool, str, tuple[str, str, str] | None]:
         """Enforce absolute precedence: operator_off > writes_paused > readonly > client_class > include_rules."""
+        if ctx.runtime.is_hub_only():
+            return False, "hub_only", None
         mode = ctx.runtime.get_auto_load_context()
         if mode == "off":
             return False, "operator_off", None
@@ -1351,7 +1353,7 @@ class ContextSubstrate:
         docs_result: dict[str, Any] | None,
         resolve_fn: Any,
     ) -> None:
-        if ctx.runtime.get_auto_load_context() == "off":
+        if ctx.runtime.is_hub_only() or ctx.runtime.get_auto_load_context() == "off":
             return
         if resolve_effective_profile(ctx, request) == "readonly":
             return
@@ -1384,6 +1386,8 @@ class ContextSubstrate:
         project_res: Any,
     ) -> dict[str, Any]:
         """Explicit `workspace_spec(include=['skills'])` handler (anti-shadowing + trust-gated repo desc)."""
+        if ctx.runtime.is_hub_only():
+            return {"ok": True, "scope": "global", "total": 0, "truncated": False, "items": []}
         eff_prof = resolve_effective_profile(ctx, request)
         proj_root: Path | None = getattr(project_res, "project_root", None)
         base_root: Path = getattr(project_res, "base_root", None) or ctx.get_workspace_root()
@@ -1458,6 +1462,8 @@ class ContextSubstrate:
         max_budget_chars: int | None = None,
     ) -> dict[str, Any] | None:
         """Build unified `workspace_context` JSON envelope or return `None` when nothing new applies."""
+        if ctx.runtime.is_hub_only():
+            return None
         allowed, _reason, session_key = self.evaluate_ambient_policy(
             ctx, request, include_rules=include_rules
         )

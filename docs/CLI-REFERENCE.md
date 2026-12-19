@@ -39,7 +39,7 @@ Paste the repository URL into Antigravity, Claude Code, Codex, or Cursor and ask
 
 | Command | Purpose |
 | :--- | :--- |
-| `gembridge up` | Initialize if needed, start the gateway and HTTPS tunnel (`--workspace`, `--port`, `--tunnel`, `--tunnel-protocol`, `--public-url`, `--setup`, `--standard`, `--read-only`, `--ui-lan`, `--host`, `--ui-cidrs`, `--extra-roots`, `--open`, `--no-open`, `--copy-token`) |
+| `gembridge up` | Initialize if needed, start the gateway and HTTPS tunnel (`--workspace`, `--hub-only` / `--no-hub-only`, `--port`, `--tunnel`, `--tunnel-protocol`, `--public-url`, `--setup`, `--standard`, `--read-only`, `--ui-lan`, `--host`, `--ui-cidrs`, `--extra-roots`, `--open`, `--no-open`, `--copy-token`) |
 | `gembridge stop` | Stop a running GemBridge process tree cleanly |
 | `gembridge restart` | Restart the managed GemBridge gateway |
 | `gembridge status` | Check supervisor PID, local `/health` status, and recent stderr logs |
@@ -71,6 +71,7 @@ gembridge up --workspace /path/to/your/code --read-only # Read-only mode (15 rea
 gembridge up --workspace /path/to/your/code --ui-lan    # Headless Linux / LAN /ui with token login
 gembridge up --workspace /path/to/your/code --public-url https://mcp.example.com
 gembridge up --workspace /path/to/your/code --tunnel none --read-only
+gembridge up --hub-only --standard --public-url https://hub.example.com  # Pure Hub router (no local workspace)
 ```
 
 ### `gembridge up` Flags
@@ -88,6 +89,7 @@ gembridge up --workspace /path/to/your/code --tunnel none --read-only
 | `--allow-shell` | `true` *(default)* | Explicitly run in `power` profile. |
 | `--standard`, `--strict` | `false` | Run in `standard` profile (10 allowlisted dev runners, no arbitrary shell). |
 | `--read-only` | `false` | Run in strict `readonly` audit profile (zero writes, zero shell). |
+| `--hub-only` / `--no-hub-only` | *(off)* | Enable/disable pure MCP Hub router mode (`TASK_GATEWAY_HUB_ONLY=1/0`); orthogonal to `--standard` / `--read-only`. Allows omitting `--workspace` on first init and defaults the security profile to `standard` (`TASK_GATEWAY_ALLOW_SHELL=0`) when no profile flag is passed. |
 | `--extra-roots <spec>` | *(none)* | Extra named mounts, e.g. `'docs:ro=/path/to/docs;libs:rw=/path/to/libs'`. |
 | `--ui-lan` / `--no-ui-lan` | `false` | Enable/disable token-authenticated `/ui` access from private LAN/Tailscale CIDRs. |
 | `--ui-cidrs <cidrs>` | *(private default)* | Comma-separated private LAN/Tailscale CIDRs allowed for `--ui-lan`. |

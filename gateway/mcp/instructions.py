@@ -35,6 +35,50 @@ def _seg_priority(seg: str, idx: int) -> int:
     return 4
 
 
+def _extract_hub_summary_text(rt: MCPServerRuntime, st: dict[str, Any]) -> str:
+    raw_hub = st.get("hub_summary")
+    if isinstance(raw_hub, str) and raw_hub.strip():
+        return raw_hub.strip()
+    hub_servers: list[dict[str, Any]] = []
+    if isinstance(raw_hub, list):
+        if all(isinstance(x, str) for x in raw_hub):
+            items_s = [x.strip() for x in raw_hub if x.strip()]
+            if items_s:
+                extra = f" +{len(items_s) - 6} more" if len(items_s) > 6 else ""
+                return f"MCP Hub: {', '.join(items_s[:6])}{extra}."
+        else:
+            hub_servers = [x for x in raw_hub if isinstance(x, dict)]
+    elif isinstance(raw_hub, dict) and isinstance(raw_hub.get("servers"), list):
+        hub_servers = [x for x in raw_hub["servers"] if isinstance(x, dict)]
+    elif rt.mcp_hub is not None:
+        sum_fn = getattr(rt.mcp_hub, "get_ui_summary", None)
+        if callable(sum_fn):
+            try:
+                summary = sum_fn()
+                if isinstance(summary, dict) and isinstance(summary.get("servers"), list):
+                    hub_servers = [x for x in summary["servers"] if isinstance(x, dict)]
+            except Exception:
+                hub_servers = []
+    enabled_srv = [s for s in hub_servers if s.get("enabled", True)]
+    if not enabled_srv:
+        return ""
+    descs: list[str] = []
+    has_cat = False
+    for s in enabled_srv[:6]:
+        sname = str(s.get("name") or "").strip()
+        smode = str(s.get("mode") or "direct").strip()
+        tcnt = s.get("tool_count")
+        if tcnt is None and isinstance(s.get("cached_tools"), list):
+            tcnt = len(s["cached_tools"])
+        if smode == "catalog":
+            has_cat = True
+        if sname:
+            descs.append(f"{sname}({smode}{f', {tcnt}t' if tcnt is not None else ''})")
+    extra = f" +{len(enabled_srv) - 6} more" if len(enabled_srv) > 6 else ""
+    cat_hint = " (catalog: mcp_hub_search + mcp_hub_call_ro/mcp_hub_call)" if has_cat else ""
+    return f"MCP Hub: {', '.join(descs)}{extra}{cat_hint}." if descs else ""
+
+
 def build_initialize_instructions(
     rt: MCPServerRuntime,
     st: dict[str, Any],
@@ -53,6 +97,31 @@ def build_initialize_instructions(
         eff_ro = bool(st["read_only"])
         eff_shell = bool(st["allow_shell"]) and not eff_ro
         prof = "readonly" if eff_ro else ("power" if eff_shell else "standard")
+    eff_hub_only = bool(st.get("hub_only", False))
+    hub_text = _extract_hub_summary_text(rt, st)
+    if eff_hub_only:
+        hub_parts: list[str] = [
+            "GemBridge Hub-Only MCP router (no local workspace mounted; local file/shell/memory/collab tools disabled)."
+        ]
+        if hub_text:
+            hub_parts.append(hub_text)
+        else:
+            hub_parts.append("MCP Hub: no downstream servers configured yet.")
+        if "auto-promote to background hub_* jobs" not in hub_text:
+            poll_tools = "job_status(wait_sec=15) or job_list" if eff_ro else "job_status(wait_sec=15), job_list, or job_cancel"
+            hub_parts.append(
+                f"Bridged MCP Hub calls >25s auto-promote to background hub_* jobs; poll {poll_tools}, or pass wait_sec=0."
+            )
+        if eff_ro:
+            hub_parts.append(
+                "READ-ONLY mode via /mcp/ro (writes disabled)."
+                if endpoint_path == "/mcp/ro"
+                else "READ-ONLY mode (writes disabled)."
+            )
+        else:
+            hub_parts.append("Downstream writes allowed via Hub (use mcp_hub_call_ro for reads).")
+        joined_hub = " ".join(hub_parts)
+        return joined_hub[:MAX_INIT_INSTRUCTIONS_CHARS]
     eff_desktop = bool(st.get("allow_desktop_handoff", False)) and not eff_ro
     eff_builtin_memory = bool(st.get("builtin_memory_enabled", True))
     eff_disabled_toolsets = normalize_disabled_toolsets(st.get("disabled_toolsets"))
@@ -102,49 +171,6 @@ def build_initialize_instructions(
         extra_m = f" +{rem_m} more" if rem_m > 0 else ""
         parts.append(f"Active mounts: {', '.join(kept_m)}{extra_m}.")
 
-    hub_text = ""
-    raw_hub = st.get("hub_summary")
-    if isinstance(raw_hub, str) and raw_hub.strip():
-        hub_text = raw_hub.strip()
-    else:
-        hub_servers: list[dict[str, Any]] = []
-        if isinstance(raw_hub, list):
-            if all(isinstance(x, str) for x in raw_hub):
-                items_s = [x.strip() for x in raw_hub if x.strip()]
-                if items_s:
-                    extra = f" +{len(items_s) - 6} more" if len(items_s) > 6 else ""
-                    hub_text = f"MCP Hub: {', '.join(items_s[:6])}{extra}."
-            else:
-                hub_servers = [x for x in raw_hub if isinstance(x, dict)]
-        elif isinstance(raw_hub, dict) and isinstance(raw_hub.get("servers"), list):
-            hub_servers = [x for x in raw_hub["servers"] if isinstance(x, dict)]
-        elif rt.mcp_hub is not None:
-            sum_fn = getattr(rt.mcp_hub, "get_ui_summary", None)
-            if callable(sum_fn):
-                try:
-                    summary = sum_fn()
-                    if isinstance(summary, dict) and isinstance(summary.get("servers"), list):
-                        hub_servers = [x for x in summary["servers"] if isinstance(x, dict)]
-                except Exception:
-                    hub_servers = []
-        enabled_srv = [s for s in hub_servers if s.get("enabled", True)] if not hub_text else []
-        if enabled_srv:
-            descs: list[str] = []
-            has_cat = False
-            for s in enabled_srv[:6]:
-                sname = str(s.get("name") or "").strip()
-                smode = str(s.get("mode") or "direct").strip()
-                tcnt = s.get("tool_count")
-                if tcnt is None and isinstance(s.get("cached_tools"), list):
-                    tcnt = len(s["cached_tools"])
-                if smode == "catalog":
-                    has_cat = True
-                if sname:
-                    descs.append(f"{sname}({smode}{f', {tcnt}t' if tcnt is not None else ''})")
-            extra = f" +{len(enabled_srv) - 6} more" if len(enabled_srv) > 6 else ""
-            cat_hint = " (catalog: mcp_hub_search + mcp_hub_call_ro/mcp_hub_call)" if has_cat else ""
-            if descs:
-                hub_text = f"MCP Hub: {', '.join(descs)}{extra}{cat_hint}."
     if hub_text:
         parts.append(hub_text)
         if "auto-promote to background hub_* jobs" not in hub_text:

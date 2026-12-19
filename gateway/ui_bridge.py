@@ -847,6 +847,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
     eff_builtin_memory = bool(snap.get("builtin_memory_enabled", True))
     eff_disabled_toolsets = mcp_server.normalize_disabled_toolsets(snap.get("disabled_toolsets"))
     eff_auto_compact = bool(snap.get("auto_compact_large_outputs", False))
+    eff_hub_only = bool(snap.get("hub_only", False))
     native_cache_key = (
         int(snap.get("config_generation", 0)),
         eff_shell,
@@ -854,6 +855,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         eff_desktop,
         eff_builtin_memory,
         eff_disabled_toolsets,
+        eff_hub_only,
         office_ops.has_office_read_support(),
         office_ops.has_office_write_support(),
     )
@@ -878,6 +880,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
             allow_desktop_handoff=eff_desktop,
             builtin_memory=eff_builtin_memory,
             disabled_toolsets=eff_disabled_toolsets,
+            hub_only=eff_hub_only,
         )
         full_native_defs = mcp_server.list_effective_native_tool_defs(
             allow_shell=eff_shell,
@@ -921,7 +924,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
             int(hub_raw.get("total_bridged_tools", 0)),
             int(hub_raw.get("exposed_hub_tools", 0)),
         )
-    hub_cache_key = (hub_gen, eff_ro)
+    hub_cache_key = (hub_gen, eff_ro, eff_hub_only)
     with ctx.overview_cache_lock:
         hub_cache = getattr(ctx, "_hub_overview_cache", None)
         if not isinstance(hub_cache, dict):
@@ -931,7 +934,11 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
     if hub_cached is not None:
         bridged_cnt, hub_chars, hub_tok, hub_all_direct_chars = hub_cached
     else:
-        bridged_tools = ctx.mcp_hub.list_exposed_tools(read_only=eff_ro)
+        bridged_tools = [
+            t
+            for t in ctx.mcp_hub.list_exposed_tools(read_only=eff_ro)
+            if not (eff_hub_only and eff_ro and t.get("name") == "mcp_hub_call")
+        ]
         bridged_cnt = len(bridged_tools)
         hub_chars, hub_tok = mcp_server.estimate_schema_tokens(bridged_tools) if bridged_tools else (0, 0)
         hub_all_direct_chars = ctx.mcp_hub.estimate_all_direct_schema_chars(read_only=eff_ro)
@@ -1017,6 +1024,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "disabled_toolsets": list(eff_disabled_toolsets),
         "auto_compact_large_outputs": eff_auto_compact,
         "mcp_readonly_hints_all": bool(snap.get("mcp_readonly_hints_all", False)),
+        "hub_only": bool(snap.get("hub_only", False)),
         "auto_load_context": str(snap.get("auto_load_context") or "off"),
         "trusted_rule_roots": list(snap.get("trusted_rule_roots") or ()),
         "workspace_context_trusted": bool(
@@ -1175,6 +1183,7 @@ def _get_mcp_capability_state(ctx: GatewayContext) -> dict[str, Any]:
         "builtin_memory_enabled": bool(snap.get("builtin_memory_enabled", True)),
         "disabled_toolsets": tuple(snap.get("disabled_toolsets") or ()),
         "mcp_readonly_hints_all": bool(snap.get("mcp_readonly_hints_all", False)),
+        "hub_only": bool(snap.get("hub_only", False)),
         "allowed_tools": allowed,
         "setup_required": bool(snap["setup_required"]),
         "max_read_lines": ctx.max_read_lines,
@@ -1197,10 +1206,11 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
             "go_test", "cargo_check", "session_sync", "wt",
         ] + (["shell"] if eff_shell else [])
     )
-    mount_aliases = [{"alias": m["alias"], "mode": m["mode"]} for m in snap["extra_mounts"]]
+    eff_hub_only = bool(snap.get("hub_only", False))
+    mount_aliases = [] if eff_hub_only else [{"alias": m["alias"], "mode": m["mode"]} for m in snap["extra_mounts"]]
     init_hub_fn = getattr(ctx.mcp_hub, "get_init_summary", None)
     hub_summary = init_hub_fn() if callable(init_hub_fn) else _spec_collect_hub(ctx)
-    desktop_clis = _detect_desktop_clis_cached() if eff_shell else []
+    desktop_clis = [] if eff_hub_only else (_detect_desktop_clis_cached() if eff_shell else [])
     return {
         "workspace_root": snap["workspace_root"],
         "public_url": snap["public_url"],
@@ -1212,15 +1222,16 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
         "builtin_memory_enabled": bool(snap.get("builtin_memory_enabled", True)),
         "disabled_toolsets": tuple(snap.get("disabled_toolsets") or ()),
         "mcp_readonly_hints_all": bool(snap.get("mcp_readonly_hints_all", False)),
-        "external_memory_servers": _detect_external_memory_servers(ctx),
+        "hub_only": eff_hub_only,
+        "external_memory_servers": [] if eff_hub_only else _detect_external_memory_servers(ctx),
         "desktop_clis": desktop_clis,
-        "is_broad_workspace": _is_broad_workspace_cached(snap["workspace_root"]),
+        "is_broad_workspace": False if eff_hub_only else _is_broad_workspace_cached(snap["workspace_root"]),
         "mount_aliases": mount_aliases,
         "hub_summary": hub_summary,
-        "handoff_beacon": ctx.collab.get_hot_handoff_beacon(max_age_hours=24.0),
-        "shell_dialect": _get_shell_dialect(ctx),
+        "handoff_beacon": None if eff_hub_only else ctx.collab.get_hot_handoff_beacon(max_age_hours=24.0),
+        "shell_dialect": "" if eff_hub_only else _get_shell_dialect(ctx),
         "os": sys.platform,
-        "allowed_tools": allowed,
+        "allowed_tools": [] if eff_hub_only else allowed,
         "setup_required": bool(snap["setup_required"]),
         "max_read_lines": ctx.max_read_lines,
         "max_batch_read_total_lines": ctx.max_batch_read_total_lines,

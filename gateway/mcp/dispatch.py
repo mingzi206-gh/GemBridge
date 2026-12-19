@@ -20,6 +20,7 @@ from ..brand import build_mcp_server_info
 from ..oauth_server import PROFILE_RANK, _resolve_public_base_url, compute_effective_profile
 from .instructions import build_initialize_instructions
 from .schemas import (
+    HUB_ONLY_NATIVE_TOOLS,
     TOOL_REGISTRY,
     _TOOL_TO_OPTIONAL_TOOLSET,
     _compact_json,
@@ -531,6 +532,7 @@ def emit_tool_metrics(
         eff_desktop = bool(st.get("allow_desktop_handoff", False)) and not eff_ro
         eff_mem = bool(st.get("builtin_memory_enabled", True))
         eff_dis = normalize_disabled_toolsets(st.get("disabled_toolsets"))
+        eff_hub_only = bool(st.get("hub_only", False))
         schema_saved_chars = compute_cached_native_schema_saved_chars(
             rt._schema_saved_cache_lock,
             rt._schema_saved_cache,
@@ -539,6 +541,7 @@ def emit_tool_metrics(
             allow_desktop_handoff=eff_desktop,
             builtin_memory=eff_mem,
             disabled_toolsets=eff_dis,
+            hub_only=eff_hub_only,
         )
         try:
             rt.on_tool_result(name, out_chars, output_saved_chars, schema_saved_chars)
@@ -581,11 +584,19 @@ def authorize_capability(
     arguments: Any,
     eff_profile: str,
     writes_paused: bool,
+    *,
+    hub_only: bool = False,
 ) -> tuple[bool, int, str]:
     """Central fail-closed capability gate for all native and bridged MCP tool calls."""
     _ = request
     spec = TOOL_REGISTRY.get(name)
     if spec is not None:
+        if hub_only and name not in HUB_ONLY_NATIVE_TOOLS:
+            return (
+                False,
+                403,
+                f"Tool '{name}' is disabled in hub-only mode (TASK_GATEWAY_HUB_ONLY=1)",
+            )
         if spec.access == "read":
             return True, 200, ""
         if spec.access == "write":
@@ -680,9 +691,10 @@ async def call_mcp_tool(
     eff_paused = bool(state["writes_paused"])
     eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
     eff_disabled_toolsets = normalize_disabled_toolsets(state.get("disabled_toolsets"))
+    eff_hub_only = bool(state.get("hub_only", False))
 
     allowed, deny_status, deny_reason = authorize_capability(
-        rt, orig_request, name, arguments, eff_profile, eff_paused
+        rt, orig_request, name, arguments, eff_profile, eff_paused, hub_only=eff_hub_only
     )
     if not allowed:
         ep_path = str(getattr(getattr(orig_request, "state", None), "mcp_endpoint_path", "/mcp") or "/mcp")

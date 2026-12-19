@@ -880,8 +880,11 @@ def _run_up(args: argparse.Namespace) -> int:
 
     env_file = home_dir / "gateway.env"
     req_profile = _resolve_requested_profile(args)
+    req_hub_only: bool | None = getattr(args, "hub_only", None)
 
-    enter_setup = bool(getattr(args, "setup", False)) or (not env_file.is_file() and not args.workspace)
+    enter_setup = bool(getattr(args, "setup", False)) or (
+        not env_file.is_file() and not args.workspace and req_hub_only is not True
+    )
 
     if enter_setup:
         env_map_pre = cfg.parse_env_file(env_file) if env_file.is_file() else {}
@@ -1040,7 +1043,26 @@ def _run_up(args: argparse.Namespace) -> int:
     if not env_file.is_file():
         init_port = args.port or 8787
         init_py = REPO_ROOT / "init.py"
-        if init_py.is_file() and (REPO_ROOT / "templates").is_dir():
+        if req_hub_only is True and not args.workspace:
+            home_dir.mkdir(parents=True, exist_ok=True)
+            for sub in ("state", "logs"):
+                (home_dir / sub).mkdir(parents=True, exist_ok=True)
+            cfg.tighten_file_acl(home_dir, is_dir=True)
+            _ensure_ripgreprc(home_dir)
+            init_prof = req_profile or "standard"
+            cfg.upsert_env_values(
+                env_file,
+                {
+                    "TASK_GATEWAY_TOKEN": secrets.token_hex(32),
+                    "TASK_GATEWAY_PORT": str(init_port),
+                    "TASK_GATEWAY_HUB_ONLY": "1",
+                    "TASK_GATEWAY_SECURITY_PROFILE": init_prof,
+                    "TASK_GATEWAY_ALLOW_SHELL": "1" if init_prof == "power" else "0",
+                    "TASK_GATEWAY_READ_ONLY": "1" if init_prof == "readonly" else "0",
+                    "LAGK_HOME": str(home_dir),
+                },
+            )
+        elif init_py.is_file() and (REPO_ROOT / "templates").is_dir():
             init_cmd = [
                 sys.executable,
                 str(init_py),
@@ -1132,6 +1154,8 @@ def _run_up(args: argparse.Namespace) -> int:
         updates["TASK_GATEWAY_READ_ONLY"] = "0"
     if args.extra_roots:
         updates["TASK_GATEWAY_EXTRA_ROOTS"] = args.extra_roots
+    if req_hub_only is not None:
+        updates["TASK_GATEWAY_HUB_ONLY"] = "1" if req_hub_only else "0"
     if req_ui_lan is not None:
         updates["TASK_GATEWAY_UI_ALLOW_LAN"] = "1" if req_ui_lan else "0"
     if validated_host_arg:
@@ -1209,6 +1233,8 @@ def _run_up(args: argparse.Namespace) -> int:
         sub_env["TASK_GATEWAY_SECURITY_PROFILE"] = req_profile
         sub_env["TASK_GATEWAY_ALLOW_SHELL"] = "1" if req_profile == "power" else "0"
         sub_env["TASK_GATEWAY_READ_ONLY"] = "1" if req_profile == "readonly" else "0"
+    if req_hub_only is not None:
+        sub_env["TASK_GATEWAY_HUB_ONLY"] = "1" if req_hub_only else "0"
     if args.extra_roots:
         sub_env["TASK_GATEWAY_EXTRA_ROOTS"] = args.extra_roots
     if cli_allow_broad:
@@ -1284,19 +1310,28 @@ def _run_up(args: argparse.Namespace) -> int:
         builtin_memory_eff = str(env_map.get("TASK_GATEWAY_BUILTIN_MEMORY", "1")).strip().lower() not in (
             "0", "false", "no", "off",
         )
+        eff_hub_only = req_hub_only if req_hub_only is not None else cfg.get_hub_only(env_map=env_map)
         tools_cnt = len(
             mcp_server.list_effective_tool_names(
                 allow_shell=allow_shell_eff,
                 read_only=read_only_eff,
                 allow_desktop_handoff=allow_desktop_eff,
                 builtin_memory=builtin_memory_eff,
+                hub_only=eff_hub_only,
             )
         )
-        mode_label = (
-            f"READ-ONLY AUDIT ({tools_cnt} MCP tools)"
-            if read_only_eff
-            else (f"POWER MODE ({tools_cnt} MCP tools)" if allow_shell_eff else f"STANDARD SAFE ({tools_cnt} MCP tools)")
-        )
+        if eff_hub_only:
+            mode_label = (
+                f"HUB-ONLY READ-ONLY ({tools_cnt} core native + Hub tools)"
+                if read_only_eff
+                else f"HUB-ONLY ROUTER ({tools_cnt} core native + Hub tools)"
+            )
+        else:
+            mode_label = (
+                f"READ-ONLY AUDIT ({tools_cnt} MCP tools)"
+                if read_only_eff
+                else (f"POWER MODE ({tools_cnt} MCP tools)" if allow_shell_eff else f"STANDARD SAFE ({tools_cnt} MCP tools)")
+            )
 
         mcp_endpoint = f"{effective_public_url}/mcp" if effective_public_url else f"http://127.0.0.1:{port}/mcp"
         print("=" * 64)
@@ -1317,8 +1352,8 @@ def _run_up(args: argparse.Namespace) -> int:
             print(f"  LAN Console    : http://{lan_url_host}:{port}/ui (token login; private LAN/Tailscale CIDRs only)")
         else:
             print(f"  Local Console  : http://127.0.0.1:{port}/ui")
-        print(f"  Workspace      : {ws_str}")
-        if env_map.get("TASK_GATEWAY_EXTRA_ROOTS"):
+        print(f"  Workspace      : {'(none - hub-only mode)' if eff_hub_only else ws_str}")
+        if not eff_hub_only and env_map.get("TASK_GATEWAY_EXTRA_ROOTS"):
             print(f"  Extra Mounts   : {env_map['TASK_GATEWAY_EXTRA_ROOTS']}")
         print(f"  Mode           : {mode_label}")
         print(f"  Token          : hidden in {env_file} (use 'gembridge pair', /ui, --copy-token, or 'gembridge token')")
@@ -1441,6 +1476,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--allow-shell", action="store_true", help="Explicitly run in Power mode (default)")
     p_up.add_argument("--standard", "--strict", dest="standard", action="store_true", help="Run in Standard mode (allowlisted runners only, no arbitrary shell)")
     p_up.add_argument("--read-only", action="store_true", help="Run in strict Read-Only audit mode (zero writes, zero shell)")
+    p_up.add_argument(
+        "--hub-only",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run as a pure MCP Hub router with no local workspace tools (sets TASK_GATEWAY_HUB_ONLY=1/0; defaults to standard profile on workspace-less init)",
+    )
     p_up.add_argument("--extra-roots", default="", help="Extra named mounts, e.g. 'docs:ro=/path/to/docs;libs=/path/to/libs'")
     p_up.add_argument("--copy-token", action="store_true", help="Copy TASK_GATEWAY_TOKEN to clipboard")
     p_up.add_argument(

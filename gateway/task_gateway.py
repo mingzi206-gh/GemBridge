@@ -151,6 +151,7 @@ from .security import (
     BodyTooLargeError,
     GatewayPermissionError,
     SafeGZipMiddleware,
+    _HubOnlyGateMiddleware,
     _SetupGateMiddleware,
     _extract_bearer_token,
     _is_link_or_junction,
@@ -328,7 +329,11 @@ def create_app(
 
             await asyncio.gather(_warm_dialect(), _warm_rg(), return_exceptions=True)
 
-        local_prewarm_task = asyncio.create_task(_prewarm_local_runtime())
+        local_prewarm_task = (
+            None
+            if ctx.runtime.is_hub_only()
+            else asyncio.create_task(_prewarm_local_runtime())
+        )
         try:
             yield
         finally:
@@ -368,6 +373,7 @@ def create_app(
         lifespan=_lifespan,
         middleware=[
             Middleware(_SetupGateMiddleware, ctx=ctx),
+            Middleware(_HubOnlyGateMiddleware, ctx=ctx),
             Middleware(SafeGZipMiddleware),
         ],
     )
@@ -514,11 +520,12 @@ def main() -> None:
     default_app = _get_default_app()
     ctx: GatewayContext = default_app.state.ctx
     ctx.log.info(
-        "Starting Task Gateway on http://%s:%d (workspace=%s, profile=%s, setup_required=%s)",
+        "Starting Task Gateway on http://%s:%d (workspace=%s, profile=%s, hub_only=%s, setup_required=%s)",
         ctx.bind_host,
         ctx.bind_port,
-        ctx.runtime.get_workspace_root(),
+        "(hub-only)" if ctx.runtime.is_hub_only() else ctx.runtime.get_workspace_root(),
         ctx.runtime.get_security_profile(),
+        ctx.runtime.is_hub_only(),
         ctx.runtime.is_setup_required(),
     )
     uvicorn.run(

@@ -723,6 +723,7 @@ def compute_cached_native_schema_saved_chars(
     allow_desktop_handoff: bool,
     builtin_memory: bool,
     disabled_toolsets: tuple[str, ...],
+    hub_only: bool = False,
 ) -> int:
     """Instance-scoped cached calculation of per-turn native schema savings (safe across office_ops toggles)."""
     key = (
@@ -731,6 +732,7 @@ def compute_cached_native_schema_saved_chars(
         bool(allow_desktop_handoff),
         bool(builtin_memory),
         tuple(disabled_toolsets),
+        bool(hub_only),
         office_ops.has_office_read_support(),
         office_ops.has_office_write_support(),
     )
@@ -744,6 +746,7 @@ def compute_cached_native_schema_saved_chars(
         allow_desktop_handoff=bool(allow_desktop_handoff),
         builtin_memory=bool(builtin_memory),
         disabled_toolsets=disabled_toolsets,
+        hub_only=bool(hub_only),
     )
     full_defs = list_effective_native_tool_defs(
         allow_shell=bool(allow_shell),
@@ -941,6 +944,7 @@ def _build_tool_registry() -> dict[str, ToolSpec]:
 TOOL_REGISTRY: dict[str, ToolSpec] = _build_tool_registry()
 _MUTATING_MCP_TOOLS: frozenset[str] = frozenset(s.name for s in TOOL_REGISTRY.values() if s.access == "write")
 WRITE_TOOL_NAMES: frozenset[str] = frozenset(s.name for s in TOOL_REGISTRY.values() if s.write_lane)
+HUB_ONLY_NATIVE_TOOLS: frozenset[str] = frozenset({"job_status", "job_list", "job_cancel"})
 
 
 def get_tool_write_lane(name: str) -> str | None:
@@ -956,7 +960,15 @@ def list_effective_tool_names(
     allow_desktop_handoff: bool = False,
     builtin_memory: bool = True,
     disabled_toolsets: tuple[str, ...] | list[str] = (),
+    hub_only: bool = False,
 ) -> list[str]:
+    if hub_only:
+        return [
+            t["name"]
+            for t in MCP_TOOL_DEFINITIONS
+            if t["name"] in HUB_ONLY_NATIVE_TOOLS
+            and (not read_only or t["name"] not in _MUTATING_MCP_TOOLS)
+        ]
     disabled = set(normalize_disabled_toolsets(disabled_toolsets))
     if not builtin_memory:
         disabled.add("memory")
@@ -988,6 +1000,7 @@ def list_effective_native_tool_defs(
     allow_desktop_handoff: bool = False,
     builtin_memory: bool = True,
     disabled_toolsets: tuple[str, ...] | list[str] = (),
+    hub_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Return effective native MCP tool definition objects for schema telemetry calculations."""
     allowed_names = set(
@@ -997,6 +1010,7 @@ def list_effective_native_tool_defs(
             allow_desktop_handoff=allow_desktop_handoff,
             builtin_memory=builtin_memory,
             disabled_toolsets=disabled_toolsets,
+            hub_only=hub_only,
         )
     )
     all_native = [
@@ -1027,9 +1041,10 @@ def build_effective_tool_defs(
         else:
             eff_profile = "standard"
     eff_ro = eff_profile == "readonly"
-    eff_shell = (eff_profile == "power") and bool(state.get("allow_shell", False))
-    eff_desktop = (not eff_ro) and bool(state.get("allow_desktop_handoff", False))
-    eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
+    eff_hub_only = bool(state.get("hub_only", False))
+    eff_shell = (not eff_hub_only) and (eff_profile == "power") and bool(state.get("allow_shell", False))
+    eff_desktop = (not eff_hub_only) and (not eff_ro) and bool(state.get("allow_desktop_handoff", False))
+    eff_builtin_memory = (not eff_hub_only) and bool(state.get("builtin_memory_enabled", True))
     eff_readonly_hints_all = bool(state.get("mcp_readonly_hints_all", False))
     eff_disabled_toolsets = normalize_disabled_toolsets(state.get("disabled_toolsets"))
     if not eff_builtin_memory and "memory" not in eff_disabled_toolsets:
@@ -1039,13 +1054,14 @@ def build_effective_tool_defs(
     eff_max_read_lines = int(state.get("max_read_lines") or 800)
     eff_max_batch_lines = int(state.get("max_batch_read_total_lines") or 2000)
     eff_max_output_chars = int(state.get("max_output_chars") or 32000)
-    off_r = ("office" not in eff_disabled_toolsets) and office_ops.has_office_read_support()
-    off_w = ("office" not in eff_disabled_toolsets) and (not eff_ro) and office_ops.has_office_write_support()
+    off_r = (not eff_hub_only) and ("office" not in eff_disabled_toolsets) and office_ops.has_office_read_support()
+    off_w = (not eff_hub_only) and ("office" not in eff_disabled_toolsets) and (not eff_ro) and office_ops.has_office_write_support()
     hub_gen = rt.hub_cache_token()
     cache_key = (
         (
             eff_profile,
             eff_ro,
+            eff_hub_only,
             eff_shell,
             eff_desktop,
             eff_builtin_memory,
@@ -1067,13 +1083,23 @@ def build_effective_tool_defs(
             if hit is not None:
                 return list(hit)
 
-    defs = [
-        copy.deepcopy(t)
-        for t in MCP_TOOL_DEFINITIONS
-        if (not eff_ro or t["name"] not in _MUTATING_MCP_TOOLS)
-        and t["name"] not in eff_disabled_tools
-    ]
-    if eff_ro:
+    if eff_hub_only:
+        defs = [
+            copy.deepcopy(t)
+            for t in MCP_TOOL_DEFINITIONS
+            if t["name"] in HUB_ONLY_NATIVE_TOOLS
+            and (not eff_ro or t["name"] not in _MUTATING_MCP_TOOLS)
+        ]
+    else:
+        defs = [
+            copy.deepcopy(t)
+            for t in MCP_TOOL_DEFINITIONS
+            if (not eff_ro or t["name"] not in _MUTATING_MCP_TOOLS)
+            and t["name"] not in eff_disabled_tools
+        ]
+    if eff_hub_only:
+        pass
+    elif eff_ro:
         ro_tools = ["git", "rg", "session_sync", "wt"]
         for td in defs:
             if td["name"] == "exec_tool":
@@ -1164,6 +1190,8 @@ def build_effective_tool_defs(
                 if isinstance(bridged, list):
                     for btool in bridged:
                         if not isinstance(btool, dict):
+                            continue
+                        if eff_hub_only and eff_ro and btool.get("name") == "mcp_hub_call":
                             continue
                         if btool.get("name") == "mcp_hub_search":
                             bcopy = copy.deepcopy(btool)

@@ -690,6 +690,53 @@ class _SetupGateMiddleware:
         await self.app(scope, receive, send)
 
 
+_HUB_ONLY_BLOCKED_REST_BASES = (
+    "/v1/files",
+    "/v1/office",
+    "/v1/net",
+    "/v1/desktop",
+    "/v1/procs",
+    "/v1/checkpoints",
+    "/v1/memory",
+    "/v1/collab",
+    "/v1/shell",
+    "/v1/exec",
+)
+
+
+def _is_hub_only_blocked_rest_path(path: str, method: str) -> bool:
+    if any(path == base or path.startswith(base + "/") for base in _HUB_ONLY_BLOCKED_REST_BASES):
+        return True
+    if path == "/jobs" and method.upper() == "POST":
+        return True
+    return False
+
+
+class _HubOnlyGateMiddleware:
+    """Pure-ASGI middleware returning 403 for local workspace REST endpoints when TASK_GATEWAY_HUB_ONLY=1."""
+
+    def __init__(self, app: Any, *, ctx: GatewayContext) -> None:
+        self.app = app
+        self.ctx = ctx
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and self.ctx.runtime.is_hub_only():
+            path = str(scope.get("path") or "")
+            method = str(scope.get("method") or "GET")
+            if _is_hub_only_blocked_rest_path(path, method):
+                resp = JSONResponse(
+                    {
+                        "ok": False,
+                        "code": "hub_only",
+                        "error": "Endpoint disabled in hub-only mode (TASK_GATEWAY_HUB_ONLY=1)",
+                    },
+                    status_code=403,
+                )
+                await resp(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 _GZIP_ALLOWED_MIMES = frozenset(
     {
         "application/json",

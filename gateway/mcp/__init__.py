@@ -374,6 +374,7 @@ class MCPServerRuntime:
             "builtin_memory_enabled": eff_builtin_memory,
             "disabled_toolsets": eff_disabled_toolsets,
             "mcp_readonly_hints_all": bool(raw.get("mcp_readonly_hints_all", False)),
+            "hub_only": bool(raw.get("hub_only", False)),
             "external_memory_servers": raw.get("external_memory_servers"),
             "mount_aliases": raw.get("mount_aliases"),
             "hub_summary": raw.get("hub_summary"),
@@ -538,6 +539,7 @@ def build_mcp_and_oauth_routes(
                 allow_desktop_handoff=desk,
                 builtin_memory=bool(rt.capability_state().get("builtin_memory_enabled", True)),
                 disabled_toolsets=tuple(rt.capability_state().get("disabled_toolsets") or ()),
+                hub_only=bool(rt.capability_state().get("hub_only", False)),
             )
         ),
         control_executor=control_executor,

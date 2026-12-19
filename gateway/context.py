@@ -132,6 +132,7 @@ class RuntimeConfig:
         disabled_toolsets: tuple[str, ...] = (),
         auto_compact_large_outputs: bool = True,
         mcp_readonly_hints_all: bool = False,
+        hub_only: bool = False,
         auto_load_context: str = "off",
         trusted_rule_roots: tuple[str, ...] = (),
         skill_roots: tuple[str, ...] = (),
@@ -164,6 +165,7 @@ class RuntimeConfig:
             self._builtin_memory_enabled = False
         self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
         self._mcp_readonly_hints_all = bool(mcp_readonly_hints_all)
+        self._hub_only = bool(hub_only)
         self._auto_load_context = cfg.normalize_auto_load_context_mode(auto_load_context)
         self._trusted_rule_roots = cfg.normalize_trusted_rule_roots(trusted_rule_roots)
         self._skill_roots = cfg.normalize_skill_roots(skill_roots)
@@ -199,7 +201,8 @@ class RuntimeConfig:
                 "disabled_toolsets": self._disabled_toolsets,
                 "auto_compact_large_outputs": self._auto_compact_large_outputs,
                 "mcp_readonly_hints_all": self._mcp_readonly_hints_all,
-                "auto_load_context": self._auto_load_context,
+                "hub_only": self._hub_only,
+                "auto_load_context": "off" if self._hub_only else self._auto_load_context,
                 "trusted_rule_roots": self._trusted_rule_roots,
                 "skill_roots": self._skill_roots,
                 "vision_provider": self._vision_provider,
@@ -285,9 +288,13 @@ class RuntimeConfig:
         with self._lock:
             return self._mcp_readonly_hints_all
 
+    def is_hub_only(self) -> bool:
+        with self._lock:
+            return self._hub_only
+
     def get_auto_load_context(self) -> str:
         with self._lock:
-            return self._auto_load_context
+            return "off" if self._hub_only else self._auto_load_context
 
     def get_trusted_rule_roots(self) -> tuple[str, ...]:
         with self._lock:
@@ -324,6 +331,7 @@ class RuntimeConfig:
         disabled_toolsets: tuple[str, ...] | list[str] | None = None,
         auto_compact_large_outputs: bool | None = None,
         mcp_readonly_hints_all: bool | None = None,
+        hub_only: bool | None = None,
         auto_load_context: str | None = None,
         trusted_rule_roots: tuple[str, ...] | list[str] | str | None = None,
         skill_roots: tuple[str, ...] | list[str] | str | None = None,
@@ -344,6 +352,7 @@ class RuntimeConfig:
             prev_builtin_memory = self._builtin_memory_enabled
             prev_disabled_toolsets = self._disabled_toolsets
             prev_mcp_readonly_hints_all = self._mcp_readonly_hints_all
+            prev_hub_only = self._hub_only
             if workspace_root is not None:
                 self._workspace_root = workspace_root
             if extra_mounts is not None:
@@ -379,6 +388,8 @@ class RuntimeConfig:
                 self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
             if mcp_readonly_hints_all is not None:
                 self._mcp_readonly_hints_all = bool(mcp_readonly_hints_all)
+            if hub_only is not None:
+                self._hub_only = bool(hub_only)
             if auto_load_context is not None:
                 self._auto_load_context = cfg.normalize_auto_load_context_mode(auto_load_context, strict=True)
             if trusted_rule_roots is not None:
@@ -408,6 +419,7 @@ class RuntimeConfig:
                 or (self._builtin_memory_enabled != prev_builtin_memory)
                 or (self._disabled_toolsets != prev_disabled_toolsets)
                 or (self._mcp_readonly_hints_all != prev_mcp_readonly_hints_all)
+                or (self._hub_only != prev_hub_only)
             )
             self._generation += 1
             snap = self.snapshot()
@@ -1577,8 +1589,11 @@ def init_context(
     raw_auto_compact = get_setting("TASK_GATEWAY_AUTO_COMPACT", "1").strip().lower()
     init_auto_compact = raw_auto_compact not in ("0", "false", "off", "no")
     init_mcp_readonly_hints_all = _get_bool("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", False)
-    init_auto_load_context = cfg.normalize_auto_load_context_mode(
-        get_setting("TASK_GATEWAY_AUTO_LOAD_CONTEXT", "off")
+    init_hub_only = _get_bool("TASK_GATEWAY_HUB_ONLY", False)
+    init_auto_load_context = (
+        "off"
+        if init_hub_only
+        else cfg.normalize_auto_load_context_mode(get_setting("TASK_GATEWAY_AUTO_LOAD_CONTEXT", "off"))
     )
     init_web_context_dedup_ttl_sec = cfg.normalize_web_context_dedup_ttl_sec(
         get_setting("TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC", "")
@@ -1595,9 +1610,13 @@ def init_context(
     init_vision_auto = raw_vision_auto not in ("0", "false", "off", "no")
 
     ws_raw = get_setting("TASK_GATEWAY_WORKSPACE_ROOT", "") or get_setting("LSM_WORKSPACE_ROOT", "")
-    init_workspace = Path(ws_raw).expanduser().resolve() if ws_raw else Path.cwd().resolve()
+    init_workspace = (
+        Path(ws_raw).expanduser().resolve()
+        if ws_raw
+        else (resolved_home if init_hub_only else Path.cwd().resolve())
+    )
 
-    raw_extra_mounts = get_setting("TASK_GATEWAY_EXTRA_ROOTS", "")
+    raw_extra_mounts = "" if init_hub_only else get_setting("TASK_GATEWAY_EXTRA_ROOTS", "")
     init_extra_mounts = cfg.parse_extra_mounts(
         raw_extra_mounts,
         forbidden_dirs=(resolved_home,),
@@ -1635,6 +1654,7 @@ def init_context(
         disabled_toolsets=init_disabled_toolsets,
         auto_compact_large_outputs=init_auto_compact,
         mcp_readonly_hints_all=init_mcp_readonly_hints_all,
+        hub_only=init_hub_only,
         auto_load_context=init_auto_load_context,
         trusted_rule_roots=init_trusted_rule_roots,
         skill_roots=init_skill_roots,

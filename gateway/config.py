@@ -172,6 +172,7 @@ ENV_UPSERT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "TASK_GATEWAY_DISABLED_TOOLSETS",
         "TASK_GATEWAY_AUTO_COMPACT",
         "TASK_GATEWAY_MCP_READONLY_HINTS_ALL",
+        "TASK_GATEWAY_HUB_ONLY",
         "TASK_GATEWAY_AUTO_LOAD_CONTEXT",
         "TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC",
         "TASK_GATEWAY_TRUSTED_RULE_ROOTS",
@@ -647,6 +648,17 @@ def get_mcp_readonly_hints_all(env_map: dict[str, str] | None = None, *, home: P
     (`/mcp/ro`, `writes_paused`, security profile, workspace jail) remain unchanged.
     """
     return _get_bool_flag("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", env_map=env_map, home=home, default=False)
+
+
+def get_hub_only(env_map: dict[str, str] | None = None, *, home: Path | None = None) -> bool:
+    """Return True when pure MCP Hub router mode (TASK_GATEWAY_HUB_ONLY) is enabled.
+
+    Orthogonal to security profiles (`power` / `standard` / `readonly`): removes all
+    local workspace tools and workspace REST endpoints, retaining only Hub meta-tools
+    (`mcp_hub_search`, `mcp_hub_call_ro`, `mcp_hub_call`), async `hub_*` job polling
+    (`job_status`, `job_list`, `job_cancel`), and enabled downstream bridged tools.
+    """
+    return _get_bool_flag("TASK_GATEWAY_HUB_ONLY", env_map=env_map, home=home, default=False)
 
 
 AUTO_LOAD_CONTEXT_MODES: frozenset[str] = frozenset({"auto", "on", "off"})

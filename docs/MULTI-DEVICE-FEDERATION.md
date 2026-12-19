@@ -108,3 +108,18 @@ You can also paste JSON/JSONC directly into **MCP Hub -> + Add manually -> Paste
   }
 }
 ```
+
+## 7. Headless Cloud Router Mode (`--hub-only`)
+
+When Device A runs on a stateless cloud node (such as a small VPS) solely to aggregate downstream workstations over Tailscale or LAN without exposing any local code folder, launch it with `--hub-only` (or `TASK_GATEWAY_HUB_ONLY=1`):
+
+```bash
+gembridge up --hub-only --standard --public-url https://hub.example.com
+```
+
+`--hub-only` is orthogonal to security profiles (`power` / `standard` / `readonly`):
+
+- **No `--workspace` required**: skips local workspace validation, `TASK_GATEWAY_EXTRA_ROOTS`, `TASK_GATEWAY_AUTO_LOAD_CONTEXT`, and local `rg`/`git` warnings in `gembridge doctor`.
+- **Lean tool surface**: exposes only async `hub_*` job polling (`job_status`, `job_list`, `job_cancel`) plus enabled MCP Hub meta-tools (`mcp_hub_search`, `mcp_hub_call_ro`, `mcp_hub_call`) and direct-mode downstream tools. Under `--read-only` or `/mcp/ro`, `job_cancel` and `mcp_hub_call` are also hidden and rejected.
+- **Defense in depth**: pruned local workspace tools (`files_*`, `office_*`, `exec_tool`, `shell_exec`, `proc_manage`, `checkpoints_manage`, `local_http_check`, `job_submit`, `workspace_spec`, `memory_manage`, `collab_board`, `desktop_handoff`) are hidden from `tools/list`, hard-rejected with `403` in `tools/call`, and blocked with `403` on corresponding REST routes while keeping `/mcp`, `/mcp/ro`, `/oauth/*`, `/health`, `/v1/spec`, `/jobs` read/cancel, and `/_local/api/*` intact.
+- **Slimmed `instructions`**: omits local workspace guidance and retains only Hub routing and `hub_*` async polling hints.
