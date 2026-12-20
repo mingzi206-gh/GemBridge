@@ -26,11 +26,11 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "array",
                     "maxItems": 8,
                     "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub", "memory", "docs", "skills"]},
-                    "description": "Sections: tree, git, runtime, ports, hub, memory, docs, skills.",
+                    "description": "Sections (incl. tree, git, docs, skills).",
                 },
                 "tree_max_entries": {"type": "integer", "minimum": 10, "maximum": 120},
-                "path": {"type": "string", "description": "Subdir or @mount to scope tree/git/memory."},
-                "project": {"type": "string", "description": "Scope for memory section."},
+                "path": {"type": "string", "description": "Subdir or @mount."},
+                "project": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -85,7 +85,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_search_batch",
-        "description": "Run 1-8 concurrent read ops (search, glob, outline, list, read, git) in one MCP roundtrip with shared budget.",
+        "description": "Run 1-8 concurrent read ops (search, glob, outline, list, read, git) in 1 RTT.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -148,7 +148,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "start_line": {"type": "integer", "minimum": 1},
                 "end_line": {"type": "integer", "minimum": 1},
                 "line_numbers": {"type": "boolean", "default": False, "description": "Prefix 'L<n>: '."},
-                "known_etag": {"type": "string", "description": "Prior files_read ETag; unchanged returns receipt only."},
+                "known_etag": {"type": "string", "description": "Prior ETag; unchanged returns receipt."},
                 "include_rules": {"type": "boolean"},
             },
             "required": ["path"],
@@ -158,7 +158,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_read_batch",
-        "description": "Read up to 10 workspace file slices or symbols in 1 RTT (2000 lines budget, lossless, redacted).",
+        "description": "Read <=10 workspace file slices or symbols in 1 RTT (<=2000 lines, lossless).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -206,7 +206,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_patch",
-        "description": "Apply surgical edits or create_if_missing on 1 or <=20 files atomically, with inline verify and rollback_on_fail.",
+        "description": "Apply surgical edits or create_if_missing on <=20 files atomically, with inline verify, rollback_on_fail, return_images, cleanup_paths.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -257,12 +257,15 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "additionalProperties": False,
                     },
                 },
-                "verify": {"description": "Post-patch check: cmd string, {tool,args,cwd}, or 1-3 check array."},
+                "verify": {"description": "Cmd, {tool,args,cwd}, or 1-3 check array."},
                 "verify_cwd": {"type": "string", "default": "."},
                 "verify_timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
-                "rollback_on_fail": {"type": "boolean", "default": False, "description": "Restore checkpoint if verify fails."},
+                "rollback_on_fail": {"type": "boolean", "default": False},
                 "compact": {"type": "boolean", "default": True},
                 "max_verify_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
+                "return_images": {"type": "array", "maxItems": 4, "items": {"type": "string"}},
+                "image_ocr": {"type": "boolean"},
+                "cleanup_paths": {"type": "array", "maxItems": 8, "items": {"type": "string"}},
             },
             "additionalProperties": False,
         },
@@ -520,15 +523,18 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
 
 MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
     "name": "shell_exec",
-    "description": "Run short workspace-jailed shell command (<=30s, Power mode, redacted); use job_submit(tool='shell') >15s.",
+    "description": "Run workspace-jailed shell command (<=30s, Power mode, redacted) with return_images/cleanup_paths; use job_submit(tool='shell') >15s.",
     "inputSchema": {
         "type": "object",
         "properties": {
             "command": {"type": "string"},
             "cwd": {"type": "string", "default": "."},
             "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
-            "compact": {"type": "boolean", "default": False, "description": "Compact output post-redaction."},
+            "compact": {"type": "boolean", "default": False},
             "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
+            "return_images": {"type": "array", "maxItems": 4, "items": {"type": "string"}},
+            "image_ocr": {"type": "boolean"},
+            "cleanup_paths": {"type": "array", "maxItems": 8, "items": {"type": "string"}},
         },
         "required": ["command"],
         "additionalProperties": False,

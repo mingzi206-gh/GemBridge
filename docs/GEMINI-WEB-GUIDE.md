@@ -55,7 +55,20 @@ If you explicitly want write and shell tools grouped under **Read only** as well
 3. **Interactive debugging (zero setup)**: Paste or drag local screenshots directly into the Gemini Web chat input (native multimodal attachment), while letting GemBridge handle repository search, edits, and tests.
 4. **External vision MCP via Local MCP Hub**: Attach a standalone vision bridge such as [`mcp-vision-bridge`](https://github.com/KuaaMU/mcp-vision-bridge) in `/ui` -> **MCP Hub** -> **+ Add manually** -> **Paste JSON / JSONC** (`VISION_NO_SYNC: "1"`).
 
-## 4. Long Chats, Compaction & Context Deduplication
+## 4. Reducing Tool Round-Trips (1-RTT Pipelines, Hub Batching & Code-as-Batch)
+
+Cloud web clients pay a full HTTPS + SSE network round-trip on every individual MCP tool call. GemBridge includes three mechanisms to collapse multi-step local loops into a single round-trip:
+
+1. **1-RTT Edit / Render / Preview / Cleanup Pipelines**:
+   - `files_patch` and `shell_exec` accept `return_images` (up to 4 generated workspace image paths, with optional `image_ocr=true`) and `cleanup_paths` (up to 8 temporary file paths deleted non-recursively with automatic checkpoints after image readback).
+   - A visual preview loop (`edit files -> run render script via verify -> attach rendered preview image -> delete temp preview file`) executes atomically on your machine in **1 MCP round-trip** instead of 4-5 separate calls.
+2. **Sequential MCP Hub Batching (`calls=[...]`)**:
+   - `mcp_hub_call` and `mcp_hub_call_ro` accept `calls=[{"tool": "...", "arguments": {...}}, ...]` (up to 8 steps, `stop_on_error=true` by default, using top-level `server` as the default server or per-step `server` overrides).
+   - All steps are pre-validated against read-only / `Pause writes` boundaries before step 0 runs, executed sequentially over warm local IPC, and coalesced into a single JSON text block (preserving any attached screenshot `ImageContent` blocks).
+3. **Code-as-Batch (`AGENTS.md` Guidance)**:
+   - Add a concise rule to your project `AGENTS.md` instructing cloud models to combine deterministic multi-file probing, image dimension/color metrics, or batch data transformations into one `files_search_batch`, `files_read_batch`, or single `shell_exec` Python/PowerShell script emitting a summary JSON payload.
+
+## 5. Long Chats, Compaction & Context Deduplication
 
 ### Mid-Chat Connector Drop After Context Compaction
 
@@ -70,7 +83,7 @@ Gemini Web rotates ephemeral `mcp-session-id` values across turns and parallel t
 - **Default (`TASK_GATEWAY_AUTO_LOAD_CONTEXT=off`)**: Explicit `workspace_spec(include=["docs", "skills"])` works cleanly on demand with zero redundant ambient re-injection.
 - **When opt-in auto-load is enabled (`auto` or `on`, Experimental)**: GemBridge deduplicates unchanged `AGENTS.md` / rule deliveries across ephemeral Web-AI sessions within a principal + profile TTL window (`TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC`, default `600` seconds; see [`CONFIGURATION.md`](CONFIGURATION.md)). Rule file edits (`etag` change) re-deliver immediately; within the TTL window, a second concurrent chat on the same repo or a post-compaction turn skips automatic re-injection unless you call `workspace_spec(include=["docs", "skills"])`, pass `include_rules=true` (when auto-load is enabled), or lower/disable the TTL (`0`).
 
-## 5. Plain-HTTP Gemini Scheduled Tasks (`local-architect` Skill)
+## 6. Plain-HTTP Gemini Scheduled Tasks (`local-architect` Skill)
 
 Generating `~/.local-agent-gateway/generated/local-architect-skill.md` is a **source-checkout** workflow:
 
@@ -82,6 +95,6 @@ The PyPI wheel (`gembridge up`) does not write `generated/local-architect-skill.
 
 Keep scheduled or unattended tasks rare, short, and read-only whenever possible; see [`PROVIDER-POLICY.md`](PROVIDER-POLICY.md).
 
-## 6. Gemini macOS App (Local MCP)
+## 7. Gemini macOS App (Local MCP)
 
 For the **Gemini macOS app** with a **Local MCP** connector, follow the [local setup and read-only test](../examples/gemini-macos/README.md). The app starts a small adapter that connects to GemBridge on the same Mac over loopback without requiring a public HTTPS tunnel.

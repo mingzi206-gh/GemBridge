@@ -40,6 +40,178 @@ DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
 MCP_SERVER_VERSION = str(_PKG_VERSION or "0.12.4")
 MAX_NON_STREAM_JOB_WAIT_SEC = 15.0
+MAX_PIPELINE_RETURN_IMAGES = 4
+MAX_PIPELINE_CLEANUP_PATHS = 8
+
+
+def _format_image_read_meta_and_block(data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    b64 = data["data_base64"]
+    mime = str(data.get("mime_type") or "image/png")
+    meta: dict[str, Any] = {
+        "ok": True,
+        "path": data.get("path"),
+        "mime_type": mime,
+        "bytes": data.get("bytes"),
+    }
+    w = data.get("width")
+    h = data.get("height")
+    if (
+        isinstance(w, int)
+        and not isinstance(w, bool)
+        and w > 0
+        and isinstance(h, int)
+        and not isinstance(h, bool)
+        and h > 0
+    ):
+        meta["width"] = w
+        meta["height"] = h
+    for extra_k in (
+        "vision_provider",
+        "vision_model",
+        "vision_description",
+        "ocr_engine",
+        "ocr_text",
+        "ocr_language",
+        "ocr_available_languages",
+        "ocr_warning",
+        "ocr_preprocessed",
+        "vision_error",
+    ):
+        if extra_k in data and data[extra_k] is not None:
+            if extra_k in ("ocr_language", "ocr_warning") and not str(data[extra_k]).strip():
+                continue
+            meta[extra_k] = data[extra_k]
+    if isinstance(meta.get("vision_description"), str) and meta["vision_description"]:
+        meta["note"] = (
+            "Image attached as MCP ImageContent with server-side vision_description "
+            "fallback for text-only MCP hosts."
+        )
+    elif "ocr_text" in meta:
+        meta["note"] = (
+            "Image attached as MCP ImageContent with local offline ocr_text "
+            "(visible text only; colors and layout are not analyzed)."
+        )
+    else:
+        meta["note"] = (
+            "Image attached as MCP ImageContent. If your client drops image blocks "
+            "(e.g. Gemini Web), do not guess visual details—call again with ocr=true "
+            "for offline text extraction, configure Vision Fallback in /ui, or ask the "
+            "user to paste the image directly."
+        )
+    return meta, {"type": "image", "data": b64, "mimeType": mime}
+
+
+def _extract_pipeline_hooks(
+    arguments: dict[str, Any],
+) -> tuple[dict[str, Any], list[str], bool, list[str], str | None]:
+    has_hooks = any(k in arguments for k in ("return_images", "image_ocr", "cleanup_paths"))
+    if not has_hooks:
+        return arguments, [], False, [], None
+    clean_args = {k: v for k, v in arguments.items() if k not in ("return_images", "image_ocr", "cleanup_paths")}
+    raw_imgs = arguments.get("return_images")
+    return_images: list[str] = []
+    if raw_imgs is not None:
+        if not isinstance(raw_imgs, list) or len(raw_imgs) > MAX_PIPELINE_RETURN_IMAGES:
+            return (
+                clean_args,
+                [],
+                False,
+                [],
+                f"'return_images' must be a list of at most {MAX_PIPELINE_RETURN_IMAGES} workspace image paths",
+            )
+        for item in raw_imgs:
+            if not isinstance(item, str) or not item.strip():
+                return clean_args, [], False, [], "'return_images' entries must be non-empty path strings"
+            return_images.append(item.strip())
+    raw_ocr = arguments.get("image_ocr")
+    image_ocr = False
+    if raw_ocr is not None:
+        if not isinstance(raw_ocr, bool):
+            return clean_args, [], False, [], "'image_ocr' must be a boolean"
+        image_ocr = raw_ocr
+    raw_clean = arguments.get("cleanup_paths")
+    cleanup_paths: list[str] = []
+    if raw_clean is not None:
+        if not isinstance(raw_clean, list) or len(raw_clean) > MAX_PIPELINE_CLEANUP_PATHS:
+            return (
+                clean_args,
+                [],
+                False,
+                [],
+                f"'cleanup_paths' must be a list of at most {MAX_PIPELINE_CLEANUP_PATHS} temporary file paths",
+            )
+        for item in raw_clean:
+            if not isinstance(item, str) or not item.strip():
+                return clean_args, [], False, [], "'cleanup_paths' entries must be non-empty path strings"
+            cleanup_paths.append(item.strip())
+    return clean_args, return_images, image_ocr, cleanup_paths, None
+
+
+async def _run_pipeline_post_hooks(
+    rt: MCPServerRuntime,
+    orig_request: Request,
+    data: dict[str, Any],
+    *,
+    return_images: list[str],
+    image_ocr: bool,
+    cleanup_paths: list[str],
+) -> list[dict[str, Any]]:
+    image_blocks: list[dict[str, Any]] = []
+    handlers = rt.handlers
+    if return_images:
+        returned_meta: list[dict[str, Any]] = []
+        if "files_read_image" not in handlers:
+            for p in return_images:
+                returned_meta.append({"ok": False, "path": p, "error": "files_read_image handler not registered"})
+        else:
+            for img_path in return_images:
+                req_img: dict[str, Any] = {"path": img_path}
+                if image_ocr:
+                    req_img["ocr"] = True
+                ist, idata = await dispatch_internal(
+                    rt, orig_request, "files_read_image", "POST", "/v1/files/read_image", json_body=req_img
+                )
+                if ist < 400 and idata.get("ok") is not False and isinstance(idata.get("data_base64"), str):
+                    meta_i, img_blk = _format_image_read_meta_and_block(idata)
+                    returned_meta.append(meta_i)
+                    image_blocks.append(img_blk)
+                else:
+                    returned_meta.append(
+                        {
+                            "ok": False,
+                            "path": img_path,
+                            "status": ist,
+                            "error": str(idata.get("error") or "Failed to read image"),
+                        }
+                    )
+        data["returned_images"] = returned_meta
+
+    if cleanup_paths:
+        cleaned_meta: list[dict[str, Any]] = []
+        if "files_delete" not in handlers:
+            for p in cleanup_paths:
+                cleaned_meta.append({"ok": False, "path": p, "error": "files_delete handler not registered"})
+        else:
+            for cpath in cleanup_paths:
+                dst, ddata = await dispatch_internal(
+                    rt,
+                    orig_request,
+                    "files_delete",
+                    "POST",
+                    "/v1/files/delete",
+                    json_body={"path": cpath, "allow_empty_dir": False, "recursive": False},
+                )
+                ok_del = dst < 400 and ddata.get("ok") is not False
+                entry_c: dict[str, Any] = {"ok": ok_del, "path": ddata.get("path", cpath)}
+                if ok_del and ddata.get("checkpoint_id"):
+                    entry_c["checkpoint_id"] = ddata["checkpoint_id"]
+                elif not ok_del:
+                    entry_c["status"] = dst
+                    entry_c["error"] = str(ddata.get("error") or "Failed to delete temporary file")
+                cleaned_meta.append(entry_c)
+        data["cleaned_paths"] = cleaned_meta
+
+    return image_blocks
 
 _GEMINI_WEB_REDIRECT_HOSTS = frozenset(
     {
@@ -717,6 +889,7 @@ async def call_mcp_tool(
             }
         )
 
+    extra_content_blocks: list[dict[str, Any]] = []
     if name == "workspace_spec":
         qp_spec: dict[str, Any] = {"caller": "mcp"}
         raw_inc = arguments.get("include")
@@ -770,71 +943,31 @@ async def call_mcp_tool(
         st, data = await dispatch_internal(rt, orig_request, "files_read_image", "POST", "/v1/files/read_image", json_body=arguments)
         is_err = st >= 400 or (data.get("ok") is False)
         if not is_err and isinstance(data.get("data_base64"), str):
-            b64 = data["data_base64"]
-            mime = str(data.get("mime_type") or "image/png")
-            meta: dict[str, Any] = {
-                "ok": True,
-                "path": data.get("path"),
-                "mime_type": mime,
-                "bytes": data.get("bytes"),
-            }
-            w = data.get("width")
-            h = data.get("height")
-            if (
-                isinstance(w, int)
-                and not isinstance(w, bool)
-                and w > 0
-                and isinstance(h, int)
-                and not isinstance(h, bool)
-                and h > 0
-            ):
-                meta["width"] = w
-                meta["height"] = h
-            for extra_k in (
-                "vision_provider",
-                "vision_model",
-                "vision_description",
-                "ocr_engine",
-                "ocr_text",
-                "ocr_language",
-                "ocr_available_languages",
-                "ocr_warning",
-                "ocr_preprocessed",
-                "vision_error",
-            ):
-                if extra_k in data and data[extra_k] is not None:
-                    if extra_k in ("ocr_language", "ocr_warning") and not str(data[extra_k]).strip():
-                        continue
-                    meta[extra_k] = data[extra_k]
-            if isinstance(meta.get("vision_description"), str) and meta["vision_description"]:
-                meta["note"] = (
-                    "Image attached as MCP ImageContent with server-side vision_description "
-                    "fallback for text-only MCP hosts."
-                )
-            elif "ocr_text" in meta:
-                meta["note"] = (
-                    "Image attached as MCP ImageContent with local offline ocr_text "
-                    "(visible text only; colors and layout are not analyzed)."
-                )
-            else:
-                meta["note"] = (
-                    "Image attached as MCP ImageContent. If your client drops image blocks "
-                    "(e.g. Gemini Web), do not guess visual details—call again with ocr=true "
-                    "for offline text extraction, configure Vision Fallback in /ui, or ask the "
-                    "user to paste the image directly."
-                )
+            meta, img_block = _format_image_read_meta_and_block(data)
             return {
                 "content": [
                     {"type": "text", "text": _compact_json(meta)},
-                    {"type": "image", "data": b64, "mimeType": mime},
+                    img_block,
                 ],
                 "isError": False,
             }
     elif name == "files_patch":
-        if "files" in arguments and "files_patch_multi" in handlers:
-            st, data = await dispatch_internal(rt, orig_request, "files_patch_multi", "POST", "/v1/files/patch_multi", json_body=arguments)
+        fwd_args, ret_imgs, img_ocr, clean_paths, hook_err = _extract_pipeline_hooks(arguments)
+        if hook_err is not None:
+            return tool_err({"ok": False, "status": 400, "error": hook_err})
+        if "files" in fwd_args and "files_patch_multi" in handlers:
+            st, data = await dispatch_internal(rt, orig_request, "files_patch_multi", "POST", "/v1/files/patch_multi", json_body=fwd_args)
         else:
-            st, data = await dispatch_internal(rt, orig_request, "files_patch", "POST", "/v1/files/patch", json_body=arguments)
+            st, data = await dispatch_internal(rt, orig_request, "files_patch", "POST", "/v1/files/patch", json_body=fwd_args)
+        if st < 400 and data.get("ok") is not False and (ret_imgs or clean_paths):
+            extra_content_blocks = await _run_pipeline_post_hooks(
+                rt,
+                orig_request,
+                data,
+                return_images=ret_imgs,
+                image_ocr=img_ocr,
+                cleanup_paths=clean_paths,
+            )
     elif name == "files_write":
         st, data = await dispatch_internal(rt, orig_request, "files_write", "POST", "/v1/files/write", json_body=arguments)
     elif name == "files_move":
@@ -858,7 +991,19 @@ async def call_mcp_tool(
                     "hint": "Switch to Power mode in /ui or set TASK_GATEWAY_ALLOW_SHELL=1 (and TASK_GATEWAY_READ_ONLY=0) in gateway.env.",
                 }
             )
-        st, data = await dispatch_internal(rt, orig_request, "shell", "POST", "/v1/shell", json_body=arguments)
+        fwd_sh_args, ret_sh_imgs, sh_img_ocr, clean_sh_paths, sh_hook_err = _extract_pipeline_hooks(arguments)
+        if sh_hook_err is not None:
+            return tool_err({"ok": False, "status": 400, "error": sh_hook_err})
+        st, data = await dispatch_internal(rt, orig_request, "shell", "POST", "/v1/shell", json_body=fwd_sh_args)
+        if st < 400 and data.get("ok") is not False and (ret_sh_imgs or clean_sh_paths):
+            extra_content_blocks = await _run_pipeline_post_hooks(
+                rt,
+                orig_request,
+                data,
+                return_images=ret_sh_imgs,
+                image_ocr=sh_img_ocr,
+                cleanup_paths=clean_sh_paths,
+            )
     elif name == "proc_manage":
         if eff_ro or not eff_shell:
             return tool_err(
@@ -1246,8 +1391,11 @@ async def call_mcp_tool(
 
     is_err = st >= 400 or (data.get("ok") is False)
     text = _compact_json(data)
+    content_blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    if extra_content_blocks:
+        content_blocks.extend(extra_content_blocks)
     res_out: dict[str, Any] = {
-        "content": [{"type": "text", "text": text}],
+        "content": content_blocks,
         "isError": is_err,
     }
     if not is_err and _should_emit_native_structured_content(orig_request, rt=rt):
