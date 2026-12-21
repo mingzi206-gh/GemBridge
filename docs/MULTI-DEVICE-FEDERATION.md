@@ -104,7 +104,13 @@ You can also paste JSON/JSONC directly into **MCP Hub -> + Add manually -> Paste
       "headers": {
         "Authorization": "Bearer YOUR_PEER_TOKEN"
       }
+    },
+    // Public zero-auth remote MCP endpoint (educational health reference, 12 read-only tools)
+    "health_vietnam": {
+      "url": "https://healthvietnam.com/mcp"
     }
   }
 }
 ```
+
+> Note: Requests to public remote MCP endpoints leave your workstation over HTTPS (GemBridge sends `User-Agent: gembridge-hub/...`, which passes Cloudflare WAF checks without extra headers). Use synthetic/non-identifying inputs and treat third-party servers as reference-only unless you control the endpoint.
