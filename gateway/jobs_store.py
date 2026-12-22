@@ -18,6 +18,7 @@ from typing import Any
 
 from starlette.requests import Request
 
+from . import rtk_adapter
 from .context import GatewayContext
 from .exec_policy import (
     _decode_bytes,
@@ -288,6 +289,7 @@ def _run_job_worker(
     timeout_sec: int,
     base_root: Path | None = None,
     caller_author: str = "",
+    rtk_used: bool = False,
 ) -> None:
     queue_wait_cap = min(max(30.0, float(timeout_sec)), 300.0)
     queue_deadline = time.monotonic() + queue_wait_cap
@@ -313,18 +315,21 @@ def _run_job_worker(
         row = _db_exec(ctx, "SELECT status FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
         if not row or row["status"] == "cancelled":
             return
+        job_env = _safe_subprocess_env(
+            ctx,
+            for_internal_tool=tool in ("session_sync", "wt"),
+            base_root=base_root,
+            caller_author=caller_author,
+        )
+        if rtk_used:
+            job_env = rtk_adapter.apply_rtk_safe_env(job_env)
         kwargs: dict[str, Any] = {
             "cwd": str(cwd_resolved),
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "bufsize": 0,
-            "env": _safe_subprocess_env(
-                ctx,
-                for_internal_tool=tool in ("session_sync", "wt"),
-                base_root=base_root,
-                caller_author=caller_author,
-            ),
+            "env": job_env,
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
