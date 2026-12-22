@@ -633,6 +633,7 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> Response:
             effective_profile=eff_profile,
         )
         rel_eff = _format_display_rel(ctx, effective_cwd)
+        caller = get_caller_identity(request)
         job_explicit_compact = "compact" in body and body.get("compact") is not None
         job_rtk_bypass = job_explicit_compact and (not _parse_bool_flag(body.get("compact"), False))
         job_rtk_used = False
@@ -640,9 +641,16 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> Response:
             rtk_bin_job = ctx.runtime.get_rtk_binary()
             if rtk_bin_job:
                 if tool == "shell" and len(args) == 1:
-                    rewritten_jcmd, job_rtk_used = await asyncio.to_thread(
-                        rtk_adapter.rewrite_shell_command, rtk_bin_job, args[0]
-                    )
+                    def _prep_job_rtk_shell() -> tuple[str, bool]:
+                        safe_jenv = _safe_subprocess_env(
+                            ctx,
+                            for_internal_tool=False,
+                            base_root=effective_root,
+                            caller_author=caller.author,
+                        )
+                        return rtk_adapter.rewrite_shell_command(rtk_bin_job, args[0], env=safe_jenv)
+
+                    rewritten_jcmd, job_rtk_used = await asyncio.to_thread(_prep_job_rtk_shell)
                     if job_rtk_used:
                         argv = _build_shell_argv(ctx, rewritten_jcmd)
                 else:
@@ -669,12 +677,20 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> Response:
         await asyncio.to_thread(
             _db_exec,
             ctx,
-            "INSERT INTO jobs (job_id, tool, args_json, cwd, status, created_at, timeout_sec) VALUES (?,?,?,?,?,?,?)",
-            (job_id, tool, json.dumps(redacted_args, ensure_ascii=False), rel_eff, "queued", time.time(), timeout_sec),
+            "INSERT INTO jobs (job_id, tool, args_json, cwd, status, created_at, timeout_sec, rtk_used) VALUES (?,?,?,?,?,?,?,?)",
+            (
+                job_id,
+                tool,
+                json.dumps(redacted_args, ensure_ascii=False),
+                rel_eff,
+                "queued",
+                time.time(),
+                timeout_sec,
+                1 if job_rtk_used else 0,
+            ),
         )
         _get_or_create_job_event(ctx, job_id)
         await asyncio.to_thread(_prune_old_jobs, ctx)
-        caller = get_caller_identity(request)
         repo_merge_job = extract_wt_merge_repo_from_argv(argv) if tool == "wt" else None
 
         def _job_worker_entry() -> None:
@@ -727,6 +743,7 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> Response:
                     row["error"] = ctx.redact(str(row["error"]))
                 row["truncated"] = bool(row["truncated"])
                 row["running_live"] = row["status"] == "running"
+                row_rtk_used = bool(row.pop("rtk_used", 0))
                 out_s_val = row.get("stdout") if isinstance(row.get("stdout"), str) else ""
                 err_s_val = row.get("stderr") if isinstance(row.get("stderr"), str) else ""
                 out_total = max(len(out_s_val), int(row.pop("stdout_total_chars", 0) or 0))
@@ -738,7 +755,7 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> Response:
                 if row.get("started_at"):
                     row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
                 done = row["status"] not in ("queued", "running")
-                if done and job_rtk_used:
+                if done and (job_rtk_used or row_rtk_used):
                     row["compacted"] = True
                     row["framework"] = "rtk"
                     row["rtk_compacted"] = True
@@ -901,6 +918,7 @@ async def handle_jobs_get(ctx: GatewayContext, request: Request) -> Response:
         row["error"] = ctx.redact(str(row["error"]))
     row["truncated"] = bool(row["truncated"])
     row["running_live"] = row["status"] == "running"
+    row_rtk_used = bool(row.pop("rtk_used", 0))
 
     full_stdout = row.get("stdout") if isinstance(row.get("stdout"), str) else ""
     full_stderr = row.get("stderr") if isinstance(row.get("stderr"), str) else ""
@@ -944,7 +962,11 @@ async def handle_jobs_get(ctx: GatewayContext, request: Request) -> Response:
     if row["started_at"]:
         row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
     compact_q = _parse_bool_flag(request.query_params.get("compact"), False)
-    if compact_q and row["status"] not in ("queued", "running") and stdout_offset is None and stderr_offset is None:
+    if row_rtk_used and row["status"] not in ("queued", "running") and stdout_offset is None and stderr_offset is None:
+        row["compacted"] = True
+        row["framework"] = "rtk"
+        row["rtk_compacted"] = True
+    elif compact_q and row["status"] not in ("queued", "running") and stdout_offset is None and stderr_offset is None:
         max_c_raw = request.query_params.get("max_compact_chars", "").strip()
         try:
             max_c = max(300, min(16000, int(max_c_raw))) if max_c_raw else MAX_COMPACT_OUTPUT_CHARS

@@ -92,7 +92,8 @@ def _init_jobs_db(ctx: GatewayContext) -> None:
                 timeout_sec INTEGER NOT NULL,
                 error TEXT DEFAULT '',
                 stdout_total_chars INTEGER DEFAULT 0,
-                stderr_total_chars INTEGER DEFAULT 0
+                stderr_total_chars INTEGER DEFAULT 0,
+                rtk_used INTEGER DEFAULT 0
             )
             """
         )
@@ -101,6 +102,8 @@ def _init_jobs_db(ctx: GatewayContext) -> None:
             conn.execute("ALTER TABLE jobs ADD COLUMN stdout_total_chars INTEGER DEFAULT 0")
         if "stderr_total_chars" not in cols:
             conn.execute("ALTER TABLE jobs ADD COLUMN stderr_total_chars INTEGER DEFAULT 0")
+        if "rtk_used" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN rtk_used INTEGER DEFAULT 0")
         conn.execute(
             "UPDATE jobs SET status='failed', error='gateway restarted', finished_at=? WHERE status IN ('queued','running')",
             (time.time(),),

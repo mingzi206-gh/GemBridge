@@ -362,6 +362,8 @@ class RuntimeConfig:
         builtin_memory_enabled: bool | None = None,
         disabled_toolsets: tuple[str, ...] | list[str] | None = None,
         auto_compact_large_outputs: bool | None = None,
+        rtk_compact_mode: str | None = None,
+        rtk_bin_override: str | None = None,
         mcp_readonly_hints_all: bool | None = None,
         hub_only: bool | None = None,
         auto_load_context: str | None = None,
@@ -420,6 +422,10 @@ class RuntimeConfig:
                     self._disabled_toolsets = tuple(ts for ts in self._disabled_toolsets if ts != "memory")
             if auto_compact_large_outputs is not None:
                 self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
+            if rtk_compact_mode is not None:
+                self._rtk_compact_mode = rtk_adapter.normalize_rtk_mode(rtk_compact_mode)
+            if rtk_bin_override is not None:
+                self._rtk_bin_override = str(rtk_bin_override).strip()
             if mcp_readonly_hints_all is not None:
                 self._mcp_readonly_hints_all = bool(mcp_readonly_hints_all)
             if hub_only is not None:
