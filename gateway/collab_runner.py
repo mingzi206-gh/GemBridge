@@ -487,15 +487,21 @@ def build_engine_launch_spec(
         return argv, prompt_text, {}
 
     if engine == "antigravity":
+        if len(prompt_text) > 8000:
+            brief_path = handoff_dir / "_task_brief.md"
+            brief_path.write_text(prompt_text, encoding="utf-8")
+            agy_prompt = f"Read and execute the full engineering task in {brief_path} inside this isolated Git worktree."
+        else:
+            agy_prompt = prompt_text
         raw_args = [
-            "-p",
             "--mode",
             "accept-edits",
             "--dangerously-skip-permissions",
             "--disable-slash-commands",
+            f"-p={agy_prompt}",
         ]
         argv = mcp_discovery.resolve_launch_argv(binary_path, raw_args)
-        return argv, prompt_text, {}
+        return argv, None, {}
 
     if engine == "opencode":
         brief_path = handoff_dir / "_task_brief.md"
@@ -2516,8 +2522,14 @@ class CollabAutoRunner:
                 raw_args = ["-p", "Review the Git diff provided on stdin and output ONLY the <<<REVIEW_JSON>>> block."]
                 stdin_txt = prompt_text
             elif judge_eng == "antigravity":
-                raw_args = ["-p", "--mode", "plan", "--disable-slash-commands"]
-                stdin_txt = prompt_text
+                if len(prompt_text) > 8000:
+                    jb = judge_cwd / "_review_brief.md"
+                    jb.write_text(prompt_text, encoding="utf-8")
+                    judge_prompt = f"Read the Git diff review brief in {jb} and output ONLY the <<<REVIEW_JSON>>> block."
+                else:
+                    judge_prompt = prompt_text
+                raw_args = ["--mode", "plan", "--disable-slash-commands", f"-p={judge_prompt}"]
+                stdin_txt = None
             else:
                 jb = judge_cwd / "_review_brief.md"
                 jb.write_text(prompt_text, encoding="utf-8")
@@ -2982,8 +2994,14 @@ def dispatch_text_to_worker(
             raw_args = ["-p", "Respond to the prompt provided on stdin clearly in Markdown."]
             stdin_txt = clean_prompt
         elif resolved_id == "antigravity":
-            raw_args = ["-p", "--mode", "plan", "--disable-slash-commands"]
-            stdin_txt = clean_prompt
+            if len(clean_prompt) > 8000:
+                pb = run_dir / "_prompt_brief.md"
+                pb.write_text(clean_prompt, encoding="utf-8")
+                agy_prompt = f"Read and respond to the prompt in {pb} clearly in Markdown."
+            else:
+                agy_prompt = clean_prompt
+            raw_args = ["--mode", "plan", "--disable-slash-commands", f"-p={agy_prompt}"]
+            stdin_txt = None
         else:
             raw_args = ["run", "--archived", clean_prompt[:3000]]
             stdin_txt = None

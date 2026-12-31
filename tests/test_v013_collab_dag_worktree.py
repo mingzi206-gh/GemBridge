@@ -409,7 +409,7 @@ class TestCollabDagAndWorktreeEngine(unittest.TestCase):
             home.mkdir()
             _init_git_repo(nested_repo)
 
-            # Verify agy CLI launch spec uses headless print + accept-edits + UTF-8 stdin
+            # Verify agy CLI launch spec attaches prompt to -p=<prompt> (after --mode) with stdin=None
             argv_agy, stdin_agy, _ = collab_runner.build_engine_launch_spec(
                 engine="antigravity",
                 binary_path=collab_runner._find_cli_binary("antigravity") or sys.executable,
@@ -417,9 +417,22 @@ class TestCollabDagAndWorktreeEngine(unittest.TestCase):
                 handoff_dir=home,
                 prompt_text="Fix bug",
             )
-            self.assertIn("-p", argv_agy)
+            self.assertIn("-p=Fix bug", argv_agy)
             self.assertIn("accept-edits", argv_agy)
-            self.assertEqual(stdin_agy, "Fix bug")
+            self.assertLess(argv_agy.index("--mode"), argv_agy.index("-p=Fix bug"))
+            self.assertIsNone(stdin_agy)
+
+            # Verify long prompts (>8000 chars) spill cleanly to _task_brief.md to avoid Windows argv limits
+            argv_agy_long, stdin_agy_long, _ = collab_runner.build_engine_launch_spec(
+                engine="antigravity",
+                binary_path=collab_runner._find_cli_binary("antigravity") or sys.executable,
+                worktree_dir=nested_repo,
+                handoff_dir=home,
+                prompt_text="x" * 9000,
+            )
+            self.assertTrue(any(a.startswith("-p=") and "_task_brief.md" in a for a in argv_agy_long))
+            self.assertTrue((home / "_task_brief.md").is_file())
+            self.assertIsNone(stdin_agy_long)
 
             # Create a real local stdio JSON-RPC MCP Patch Worker script that fails Turn 1 verify and self-heals on Turn 2
             fake_mcp_script = home / "fake_patch_worker_mcp.py"
