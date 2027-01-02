@@ -85,3 +85,15 @@ If contributing code changes to GemBridge itself, see [`CONTRIBUTING.md`](CONTRI
 
 - **Live hot-reload (no restart)**: open `http://127.0.0.1:8787/ui` to switch workspace folders, `@mount` directories, or security profiles (`power` / `standard` / `readonly`) immediately.
 - **CLI**: re-run `gembridge up --workspace "<NEW_WORKSPACE>"` (preserves the existing token and custom port).
+
+## 5. Contributor & Multi-Agent Engineering Governance (Poteto v3)
+
+```yaml
+project_id: gembridge
+hindsight_bank: project:GemBridge
+collab_scope: project:GemBridge
+default_base_branch: main
+poteto_version: 3
+```
+
+Contributors and coding agents developing `GemBridge` itself MUST follow [`CONTRIBUTING.md`](CONTRIBUTING.md), [`OWNERS.md`](OWNERS.md), and [`brain/verification.md`](brain/verification.md). Run `just setup` once after cloning to bind `.githooks/`, and run `just lint` / `just test` / `just verify` inside an isolated worktree before opening a Pull Request.

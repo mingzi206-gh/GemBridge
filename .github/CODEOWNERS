@@ -1,0 +1,65 @@
+# AUTO-GENERATED FROM OWNERS.md BY scripts/sync-codeowners.py
+# DO NOT EDIT MANUALLY — update OWNERS.md and run `just sync-owners` (or `./scripts/sync-codeowners.py --write`).
+
+# Default repository owners
+* @mingzi206-gh @JingYao152
+
+# 1. Parallel Module Seams (from OWNERS.md)
+# Lane: lane-routes
+/gateway/routes/ @mingzi206-gh @JingYao152
+# Lane: lane-mcp
+/gateway/mcp/ @mingzi206-gh @JingYao152
+# Lane: lane-hub
+/gateway/hub/ @mingzi206-gh @JingYao152
+# Lane: lane-ui-oauth
+/gateway/local_ui.py @mingzi206-gh @JingYao152
+/gateway/oauth_server.py @mingzi206-gh @JingYao152
+/gateway/oauth_i18n.py @mingzi206-gh @JingYao152
+/gateway/ui_assets/ @mingzi206-gh @JingYao152
+# Lane: lane-core-tests
+/gateway/cli.py @mingzi206-gh @JingYao152
+/gateway/doctor.py @mingzi206-gh @JingYao152
+/gateway/service.py @mingzi206-gh @JingYao152
+/gateway/config.py @mingzi206-gh @JingYao152
+/gateway/context*.py @mingzi206-gh @JingYao152
+/gateway/collab_*.py @mingzi206-gh @JingYao152
+/gateway/*_store.py @mingzi206-gh @JingYao152
+/gateway/rtk_adapter.py @mingzi206-gh @JingYao152
+/gateway/verify_and_compact.py @mingzi206-gh @JingYao152
+/gateway/worktree_ops.py @mingzi206-gh @JingYao152
+/gateway/wt.py @mingzi206-gh @JingYao152
+/native/ @mingzi206-gh @JingYao152
+/tests/ @mingzi206-gh @JingYao152
+# Lane: lane-docs
+/docs/ @mingzi206-gh @JingYao152
+/examples/ @mingzi206-gh @JingYao152
+/templates/ @mingzi206-gh @JingYao152
+/assets/ @mingzi206-gh @JingYao152
+/CHANGELOG.md @mingzi206-gh @JingYao152
+
+# 2. Governance & Engineering Workflow Root Surfaces
+/AGENTS.md @mingzi206-gh @JingYao152
+/OWNERS.md @mingzi206-gh @JingYao152
+/.github/ @mingzi206-gh @JingYao152
+/.githooks/ @mingzi206-gh @JingYao152
+/brain/ @mingzi206-gh @JingYao152
+/.agents/ @mingzi206-gh @JingYao152
+/justfile @mingzi206-gh @JingYao152
+/Justfile @mingzi206-gh @JingYao152
+/scripts/check-brain-integrity.sh @mingzi206-gh @JingYao152
+/scripts/agent-lane.sh @mingzi206-gh @JingYao152
+/scripts/sync-codeowners.py @mingzi206-gh @JingYao152
+
+# 3. Frozen Shared Contracts (Last-match-wins; GembridgeCF lease + owner review required)
+/pyproject.toml @mingzi206-gh @JingYao152
+/requirements.txt @mingzi206-gh @JingYao152
+/gateway/__init__.py @mingzi206-gh @JingYao152
+/gateway/task_gateway.py @mingzi206-gh @JingYao152
+/gateway/security.py @mingzi206-gh @JingYao152
+/gateway/exec_policy.py @mingzi206-gh @JingYao152
+/gateway/file_ops.py @mingzi206-gh @JingYao152
+/gateway/rest_routes.py @mingzi206-gh @JingYao152
+/gateway/mcp_server.py @mingzi206-gh @JingYao152
+/gateway/mcp_hub.py @mingzi206-gh @JingYao152
+/README.md @mingzi206-gh @JingYao152
+/README_zh.md @mingzi206-gh @JingYao152

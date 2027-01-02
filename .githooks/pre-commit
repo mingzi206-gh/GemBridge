@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Poteto v3 Shift-Left Pre-Commit Gate:
+# 1. Blocks direct commits on protected trunk branches (main/master) unless POTETO_ALLOW_MAIN_COMMIT=1
+# 2. Scans staged additions for hardcoded secrets, tokens, cookies, and private keys
+# 3. Blocks unresolved merge conflict markers, OS/index junk, and oversized staged blobs (>10 MiB)
+
+set -euo pipefail
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "[ERR] python3 (>= 3.10) is required by .githooks/pre-commit." >&2
+  exit 1
+fi
+
+python3 - <<'PY'
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+def git(*args: str, text: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], capture_output=True, text=text)
+
+top_proc = git("rev-parse", "--show-toplevel")
+if top_proc.returncode != 0:
+    sys.exit(0)
+root = Path(top_proc.stdout.strip())
+
+# 1. Protected trunk branch check (detached HEAD during rebase/bisect is permitted)
+br_proc = git("symbolic-ref", "--quiet", "--short", "HEAD")
+branch = br_proc.stdout.strip() if br_proc.returncode == 0 else ""
+
+protected = {"main", "master"}
+agents_md = root / "AGENTS.md"
+if agents_md.is_file():
+    m = re.search(r"^default_base_branch:\s*([A-Za-z0-9._/-]+)", agents_md.read_text(encoding="utf-8", errors="ignore"), re.M)
+    if m:
+        protected.add(m.group(1).strip())
+
+if branch in protected and os.environ.get("POTETO_ALLOW_MAIN_COMMIT") != "1":
+    print(f"[BLOCKED] Direct commit on protected trunk branch '{branch}' is prohibited.", file=sys.stderr)
+    print("  Create an isolated worktree or feature branch first:", file=sys.stderr)
+    if (root / "scripts/agent-lane.sh").is_file():
+        print("    ./scripts/agent-lane.sh spawn human <lane-slug>", file=sys.stderr)
+    print("    git switch -c feat/<short-slug>", file=sys.stderr)
+    print("  (Emergency bootstrap override: POTETO_ALLOW_MAIN_COMMIT=1 git commit ...)", file=sys.stderr)
+    sys.exit(1)
+
+# 2. Staged file path & blob size checks
+names_proc = git("diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR", text=False)
+raw_paths = [p.decode("utf-8", errors="replace") for p in names_proc.stdout.split(b"\x00") if p]
+if not raw_paths:
+    sys.exit(0)
+
+max_mb = float(os.environ.get("POTETO_MAX_BLOB_MB", "10"))
+max_bytes = int(max_mb * 1024 * 1024)
+forbidden_path_re = re.compile(r"(^|/)\.DS_Store$|(^|/)\.codegraph(/|$)|\.(sqlite|sqlite-wal|sqlite-shm)$")
+
+errors: list[str] = []
+for rel in raw_paths:
+    if forbidden_path_re.search(rel):
+        errors.append(f"Forbidden OS/runtime artifact staged: {rel} (unstage with 'git restore --staged -- {rel}')")
+        continue
+    sz_proc = git("cat-file", "-s", f":{rel}")
+    if sz_proc.returncode == 0:
+        try:
+            sz = int(sz_proc.stdout.strip())
+            if sz > max_bytes:
+                errors.append(f"Staged blob exceeds {max_mb:.1f} MiB limit ({sz / (1024*1024):.2f} MiB): {rel}")
+        except ValueError:
+            pass
+
+# 3. Staged diff secret & conflict-marker scan
+diff_proc = git("diff", "--cached", "-U0", "--diff-filter=ACMR", "--no-color", text=False)
+diff_text = diff_proc.stdout.decode("utf-8", errors="ignore")
+
+c_open = "<" * 7 + " "
+c_close = ">" * 7 + " "
+
+secret_rules = [
+    ("GitHub PAT", re.compile(r"gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}")),
+    ("OpenAI / Anthropic Key", re.compile(r"sk-(?:ant-)?[A-Za-z0-9_\-]{20,}")),
+    ("Google API Key", re.compile(r"AIza[0-9A-Za-z\-_]{30,}")),
+    ("AWS Access Key", re.compile(r"AKIA[0-9A-Z]{16}")),
+    ("Private Key PEM", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("Bilibili Session Cookie", re.compile(r"(?:SESSDATA|bili_jct)=[A-Za-z0-9%]{12,}")),
+    ("Gateway Master Token", re.compile(r"TASK_GATEWAY_TOKEN\s*=\s*['\"]?[A-Za-z0-9_\-]{20,}")),
+    ("Hardcoded Secret Assignment", re.compile(r"(?:api_key|apikey|client_secret|access_token|password)\s*[:=]\s*['\"][^'\"$\{\}\s]{12,}['\"]", re.I)),
+]
+
+cur_file = ""
+cur_line = 0
+hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+for raw_line in diff_text.splitlines():
+    if raw_line.startswith("+++ b/"):
+        cur_file = raw_line[6:]
+        continue
+    hm = hunk_re.match(raw_line)
+    if hm:
+        cur_line = int(hm.group(1)) - 1
+        continue
+    if raw_line.startswith("+") and not raw_line.startswith("+++"):
+        cur_line += 1
+        added = raw_line[1:]
+        if added.startswith(c_open) or added.startswith(c_close):
+            errors.append(f"Unresolved merge conflict marker in {cur_file}:{cur_line}")
+            continue
+        if "poteto-allow-secret" in added:
+            continue
+        for label, pat in secret_rules:
+            if pat.search(added):
+                errors.append(f"Potential {label} detected in {cur_file}:{cur_line} (value redacted)")
+                break
+
+if errors:
+    print("[BLOCKED] Poteto pre-commit security & hygiene check failed:", file=sys.stderr)
+    for err in errors[:20]:
+        print(f"  - {err}", file=sys.stderr)
+    sys.exit(1)
+PY
