@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Poteto v3 Pre-Push Gate:
+# 1. Enforces PR-Only trunk policy (blocks direct push to main/master unless POTETO_ALLOW_MAIN_PUSH=1)
+# 2. Runs fast (<0.3s) zero-write governance & CODEOWNERS drift checks before pushing
+
+set -euo pipefail
+
+REMOTE_NAME="${1:-origin}"
+PUSH_STDIN="$(cat)"
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "[ERR] python3 (>= 3.10) is required by .githooks/pre-push." >&2
+  exit 1
+fi
+
+python3 - "${REMOTE_NAME}" "${PUSH_STDIN}" <<'PY'
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+remote_name = sys.argv[1]
+push_lines = sys.argv[2].splitlines()
+
+top_proc = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+if top_proc.returncode != 0:
+    sys.exit(0)
+root = Path(top_proc.stdout.strip())
+
+protected = {"refs/heads/main", "refs/heads/master"}
+agents_md = root / "AGENTS.md"
+if agents_md.is_file():
+    m = re.search(r"^default_base_branch:\s*([A-Za-z0-9._/-]+)", agents_md.read_text(encoding="utf-8", errors="ignore"), re.M)
+    if m:
+        protected.add(f"refs/heads/{m.group(1).strip()}")
+
+if os.environ.get("POTETO_ALLOW_MAIN_PUSH") != "1":
+    for line in push_lines:
+        parts = line.strip().split()
+        if len(parts) == 4:
+            _local_ref, _local_sha, remote_ref, _remote_sha = parts
+            if remote_ref in protected:
+                br = remote_ref.removeprefix("refs/heads/")
+                print(f"[BLOCKED] Direct push to protected trunk '{remote_name}/{br}' is prohibited (PR-Only workflow).", file=sys.stderr)
+                print("  Push your feature branch and open a Pull Request instead:", file=sys.stderr)
+                print(f"    git push -u {remote_name} HEAD", file=sys.stderr)
+                print("    gh pr create --fill", file=sys.stderr)
+                print("  (Emergency bootstrap override: POTETO_ALLOW_MAIN_PUSH=1 git push ...)", file=sys.stderr)
+                sys.exit(1)
+
+# Fast zero-write governance & CODEOWNERS checks
+brain_chk = root / "scripts/check-brain-integrity.sh"
+if brain_chk.is_file() and os.access(brain_chk, os.X_OK) and (root / "brain").is_dir():
+    res = subprocess.run([str(brain_chk), "--mode", "project", "--root", str(root)])
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+
+sync_co = root / "scripts/sync-codeowners.py"
+if sync_co.is_file() and (root / "OWNERS.md").is_file() and (root / ".github/CODEOWNERS").is_file():
+    res = subprocess.run([sys.executable, str(sync_co), "--check", "--root", str(root)])
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+PY
